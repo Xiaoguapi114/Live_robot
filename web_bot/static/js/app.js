@@ -1,0 +1,863 @@
+// ======================== Navigation ========================
+
+let currentPage = 'login';
+
+const PAGE_MOOD = {
+  login: {
+    tag: 'waifu',
+    accent: '#ff6fb5',
+    soft: 'rgba(67,217,255,0.2)',
+    fallback: 'linear-gradient(135deg, rgba(255,111,181,0.24), rgba(67,217,255,0.16))',
+  },
+  basic: {
+    tag: 'maid',
+    accent: '#43d9ff',
+    soft: 'rgba(88,230,185,0.18)',
+    fallback: 'linear-gradient(135deg, rgba(67,217,255,0.24), rgba(88,230,185,0.16))',
+  },
+  persona: {
+    tag: 'waifu',
+    accent: '#ff7ac8',
+    soft: 'rgba(124,92,255,0.18)',
+    fallback: 'linear-gradient(135deg, rgba(255,122,200,0.24), rgba(124,92,255,0.16))',
+  },
+  advanced: {
+    tag: 'uniform',
+    accent: '#ffd166',
+    soft: 'rgba(255,111,181,0.18)',
+    fallback: 'linear-gradient(135deg, rgba(255,209,102,0.24), rgba(255,111,181,0.16))',
+  },
+  monitor: {
+    tag: 'waifu',
+    accent: '#58e6b9',
+    soft: 'rgba(67,217,255,0.18)',
+    fallback: 'linear-gradient(135deg, rgba(88,230,185,0.22), rgba(67,217,255,0.16))',
+  },
+};
+
+const animeImageCache = {};
+const LOCAL_ANIME_IMAGES = {
+  background: [
+    '/static/anime_local/bg_local_1.jpg',
+    '/static/anime_local/bg_local_2.jpg',
+    '/static/anime_local/bg_local_3.jpg',
+  ],
+  hero: [
+    '/static/anime_local/hero_local_1.jpg',
+    '/static/anime_local/hero_local_2.jpg',
+    '/static/anime_local/bg_local_1.jpg',
+  ],
+  portrait: [
+    '/static/anime_local/portrait_local_1.jpg',
+    '/static/logo/pipi.jpg',
+  ],
+};
+
+function pickLocalAnime(role) {
+  const pool = LOCAL_ANIME_IMAGES[role] || LOCAL_ANIME_IMAGES.hero;
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+function cssUrl(url) {
+  return `url("${String(url).replace(/["\\]/g, '')}")`;
+}
+
+function normalizeImageUrl(url) {
+  if (!url) return '';
+  if (url.startsWith('//')) return 'https:' + url;
+  return url;
+}
+
+function imageFromPayload(data) {
+  if (!data) return '';
+  if (typeof data === 'string') return normalizeImageUrl(data);
+  const nested = data.data && typeof data.data === 'object' ? data.data : {};
+  return normalizeImageUrl(
+    data.data_url ||
+    data.local_url ||
+    data.imgurl ||
+    data.url ||
+    data.image ||
+    nested.data_url ||
+    nested.imgurl ||
+    nested.url ||
+    nested.image ||
+    ''
+  );
+}
+
+async function fetchJsonImage(url, sourceName) {
+  const resp = await fetch(url, {
+    headers: { Accept: 'application/json' },
+    cache: 'no-store',
+  });
+  if (!resp.ok) throw new Error(`${sourceName} request failed`);
+  return imageFromPayload(await resp.json());
+}
+
+async function fetchDomesticAnimeImage(role) {
+  const layout = role === 'portrait' ? 'mobile' : 'pc';
+  const zhuqiyType = role === 'portrait' ? 'mb' : 'pc';
+  const tomysSize = role === 'portrait' ? 'small' : 'large';
+  const providers = [
+    async () => `https://rimg.zhuqiy.top/api/random?type=${zhuqiyType}&t=${Date.now()}`,
+    () => fetchJsonImage(`https://api.tomys.top/api/acgimg?return=json&size=${tomysSize}`, 'api.tomys.top'),
+    () => fetchJsonImage('https://api.mtyqx.cn/api/random.php?return=json', 'api.mtyqx.cn'),
+    () => fetchJsonImage(`https://imgapi.cn/api.php?zd=${layout}&fl=dongman&gs=json`, 'imgapi.cn'),
+  ];
+
+  for (const provider of providers) {
+    try {
+      const imageUrl = await provider();
+      if (imageUrl) return imageUrl;
+    } catch (e) {
+      // Try the next domestic source.
+    }
+  }
+  return pickLocalAnime(role);
+}
+
+async function fetchAnimeImage(tag, options = {}) {
+  const safeTag = tag || 'waifu';
+  const role = options.role || 'hero';
+  const nonce = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+  try {
+    const localResp = await fetch(`/api/anime/image?tag=${encodeURIComponent(safeTag)}&role=${encodeURIComponent(role)}&nonce=${nonce}`, {
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+    });
+    if (localResp.ok) {
+      const localData = await localResp.json();
+      if (localData && localData.ok && (localData.data_url || localData.local_url || localData.url)) {
+        return localData.data_url || localData.local_url || localData.url;
+      }
+    }
+  } catch (e) {
+    // Static previews do not have the FastAPI endpoint; fall through to domestic APIs.
+  }
+
+  return fetchDomesticAnimeImage(role);
+}
+
+function setAnimeVisual(imageUrl) {
+  if (!imageUrl) return;
+  document.documentElement.style.setProperty('--hero-image', cssUrl(imageUrl));
+
+  document.querySelectorAll('.hero-portrait').forEach(frame => {
+    const img = frame.querySelector('.hero-anime-img');
+    if (!img) return;
+    frame.classList.remove('loaded');
+    img.onload = () => frame.classList.add('loaded');
+    img.onerror = () => frame.classList.remove('loaded');
+    img.src = imageUrl;
+  });
+}
+
+async function hydrateBackgroundAnime() {
+  const fallbackImage = pickLocalAnime('background');
+  document.documentElement.style.setProperty('--app-bg-image', cssUrl(fallbackImage));
+  document.body.classList.add('has-anime-bg');
+
+  try {
+    const imageUrl = await fetchAnimeImage('waifu', { fresh: true, role: 'background' });
+    if (!imageUrl) return;
+    document.documentElement.style.setProperty('--app-bg-image', cssUrl(imageUrl));
+    document.body.classList.add('has-anime-bg');
+  } catch (e) {
+    document.body.classList.remove('has-anime-bg');
+  }
+}
+
+async function preloadAnimeImage(page) {
+  if (Object.prototype.hasOwnProperty.call(animeImageCache, page)) {
+    return animeImageCache[page];
+  }
+  const mood = PAGE_MOOD[page] || PAGE_MOOD.login;
+  try {
+    animeImageCache[page] = await fetchAnimeImage(mood.tag, { role: 'hero' }) || pickLocalAnime('hero');
+  } catch (e) {
+    animeImageCache[page] = pickLocalAnime('hero');
+  }
+  return animeImageCache[page];
+}
+
+async function applyAnimeMood(page) {
+  const mood = PAGE_MOOD[page] || PAGE_MOOD.login;
+  document.documentElement.style.setProperty('--mood-accent', mood.accent);
+  document.documentElement.style.setProperty('--mood-soft', mood.soft);
+  document.documentElement.style.setProperty('--hero-image', mood.fallback);
+  setAnimeVisual(pickLocalAnime('hero'));
+
+  const imageUrl = await preloadAnimeImage(page);
+  if (currentPage === page && imageUrl) {
+    setAnimeVisual(imageUrl);
+  }
+}
+
+async function hydrateSidebarAnime() {
+  const img = document.getElementById('sidebar-anime-img');
+  if (!img) return;
+  img.src = pickLocalAnime('portrait');
+  img.onload = () => img.closest('.sidebar-art')?.classList.add('loaded');
+  img.onerror = () => img.closest('.sidebar-art')?.classList.remove('loaded');
+
+  try {
+    const imageUrl = await fetchAnimeImage('waifu', { role: 'portrait' }) || pickLocalAnime('portrait');
+    if (!imageUrl) return;
+    img.onload = () => img.closest('.sidebar-art')?.classList.add('loaded');
+    img.onerror = () => img.closest('.sidebar-art')?.classList.remove('loaded');
+    img.src = imageUrl;
+  } catch (e) {
+    img.onload = () => img.closest('.sidebar-art')?.classList.add('loaded');
+    img.onerror = () => img.closest('.sidebar-art')?.classList.remove('loaded');
+    img.src = pickLocalAnime('portrait');
+  }
+}
+
+function warmAnimeImages() {
+  Object.keys(PAGE_MOOD).forEach(page => {
+    if (page !== currentPage) preloadAnimeImage(page);
+  });
+}
+
+document.querySelectorAll('.nav-item').forEach(btn => {
+  btn.addEventListener('click', () => switchPage(btn.dataset.page));
+});
+
+function switchPage(page) {
+  currentPage = page;
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
+  document.querySelector(`.nav-item[data-page="${page}"]`).classList.add('active');
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  document.getElementById(`page-${page}`).classList.add('active');
+  applyAnimeMood(page);
+
+  if (page === 'basic' || page === 'persona' || page === 'advanced') loadConfig();
+  if (page === 'monitor') updateMonitorButtons();
+}
+
+
+// ======================== Toast ========================
+
+function toast(msg, level) {
+  const el = document.createElement('div');
+  el.className = `toast ${level || 'info'}`;
+  el.textContent = msg;
+  const container = document.getElementById('toast-container');
+  container.appendChild(el);
+  setTimeout(() => { el.remove(); }, 2600);
+}
+
+
+// ======================== QR Login ========================
+
+let qrPollTimer = null;
+let qrCodeInstance = null;
+
+async function getQRCode() {
+  const btn = document.getElementById('btn-get-qr');
+  btn.disabled = true;
+  btn.textContent = '正在生成...';
+
+  if (qrPollTimer) { clearInterval(qrPollTimer); qrPollTimer = null; }
+
+  const qrcodeEl = document.getElementById('qrcode');
+  qrcodeEl.innerHTML = '';
+  qrCodeInstance = null;
+
+  try {
+    const resp = await fetch('/api/qr/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    const data = await resp.json();
+
+    if (!data.ok) {
+      toast('生成二维码失败: ' + data.error, 'error');
+      btn.disabled = false;
+      btn.textContent = '获取登录二维码';
+      return;
+    }
+
+    document.getElementById('qr-empty').style.display = 'none';
+    document.getElementById('qr-active').style.display = 'flex';
+    qrCodeInstance = new QRCode(qrcodeEl, {
+      text: data.url, width: 200, height: 200,
+      colorDark: '#000000', colorLight: '#ffffff',
+    });
+
+    const statusEl = document.getElementById('qr-status');
+    statusEl.textContent = '等待扫码...';
+    statusEl.className = 'qr-state waiting';
+
+    btn.textContent = '刷新二维码';
+    btn.disabled = false;
+
+    qrPollTimer = setInterval(() => pollQRStatus(data.qrcode_key), 2000);
+
+  } catch (e) {
+    toast('网络错误: ' + e.message, 'error');
+    btn.disabled = false;
+    btn.textContent = '获取登录二维码';
+  }
+}
+
+async function pollQRStatus(qrcodeKey) {
+  try {
+    const resp = await fetch('/api/qr/poll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ qrcode_key: qrcodeKey }),
+    });
+    const data = await resp.json();
+
+    if (!data.ok) { toast('轮询失败: ' + data.error, 'error'); stopQRPoll(); return; }
+
+    const statusEl = document.getElementById('qr-status');
+
+    if (data.status === 'success') {
+      stopQRPoll();
+      statusEl.textContent = '✓ 登录成功';
+      statusEl.className = 'qr-state success';
+
+      const cookieRaw = data.cookie_raw || '';
+      document.getElementById('login-cookie').value = cookieRaw;
+      document.getElementById('login-state').textContent = '已登录 ' + cookieRaw.slice(0, 30) + '…';
+
+      const match = cookieRaw.match(/bili_jct=([^;]+)/);
+      const biliJct = match ? match[1] : '';
+      document.getElementById('cfg-cookie_raw').value = cookieRaw;
+      document.getElementById('cfg-bili_jct').value = biliJct;
+
+      toast('登录成功！Cookie 已自动填充', 'success');
+      setTimeout(() => switchPage('basic'), 800);
+
+    } else if (data.status === 'scanned') {
+      statusEl.textContent = '已扫码 · 请在手机上确认';
+      statusEl.className = 'qr-state scanned';
+    } else if (data.status === 'expired') {
+      stopQRPoll();
+      statusEl.textContent = '二维码已过期';
+      statusEl.className = 'qr-state expired';
+      toast('二维码已过期，请重新获取', 'error');
+    } else {
+      statusEl.textContent = '等待扫码...';
+      statusEl.className = 'qr-state waiting';
+    }
+  } catch (e) {
+    console.error('Poll error:', e);
+  }
+}
+
+function stopQRPoll() {
+  if (qrPollTimer) { clearInterval(qrPollTimer); qrPollTimer = null; }
+}
+
+
+// ======================== Config ========================
+
+const CONFIG_KEYS = [
+  'deepseek_base_url', 'deepseek_model',
+  'deepseek_thinking_enabled', 'deepseek_reasoning_effort',
+  'deepseek_timeout_sec', 'deepseek_max_tokens',
+  'persona_user_prompt', 'active_api_key_profile',
+  'room_id', 'cookie_raw', 'bili_jct',
+  'trigger_new_danmaku_count', 'use_latest_n_danmaku',
+  'send_min_gap_sec', 'send_jitter_sec', 'max_backoff_sec',
+  'memory_limit', 'enable_persistent_chat_memory',
+  'chat_memory_dir', 'max_chat_memory_lines_for_prompt',
+  'max_chat_memory_chars_for_prompt',
+  'min_reply_chars', 'max_reply_chars',
+  'bot_name', 'bot_mention_names', 'ignored_keywords'
+];
+
+let configLoaded = false;
+let apiKeyProfiles = [];
+
+function parseRoomIdValue(value) {
+  const text = String(value || '').trim();
+  const urlMatch = text.match(/live\.bilibili\.com\/(?:blanc\/)?(\d+)/i);
+  if (urlMatch) return parseInt(urlMatch[1], 10) || 0;
+  const digitMatch = text.match(/\d{3,}/);
+  return digitMatch ? (parseInt(digitMatch[0], 10) || 0) : 0;
+}
+
+function normalizeRoomIdInput() {
+  const el = document.getElementById('cfg-room_id');
+  if (!el) return 0;
+  const roomId = parseRoomIdValue(el.value);
+  if (roomId) el.value = String(roomId);
+  return roomId;
+}
+
+let customSelectsReady = false;
+
+function closeCustomSelects(except) {
+  document.querySelectorAll('.custom-select.open').forEach(wrapper => {
+    if (wrapper !== except) {
+      wrapper.classList.remove('open');
+      wrapper.querySelector('.custom-select-trigger')?.setAttribute('aria-expanded', 'false');
+    }
+  });
+}
+
+function enhanceCustomSelect(select) {
+  if (!select || select.dataset.customSelect === 'ready') return;
+  select.dataset.customSelect = 'ready';
+  select.classList.add('native-select-hidden');
+
+  const wrapper = document.createElement('div');
+  wrapper.className = 'custom-select';
+
+  const trigger = document.createElement('button');
+  trigger.type = 'button';
+  trigger.className = 'custom-select-trigger';
+  trigger.setAttribute('aria-haspopup', 'listbox');
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.innerHTML = '<span></span>';
+
+  const menu = document.createElement('div');
+  menu.className = 'custom-select-menu';
+  menu.setAttribute('role', 'listbox');
+
+  wrapper.appendChild(trigger);
+  wrapper.appendChild(menu);
+  select.insertAdjacentElement('afterend', wrapper);
+
+  trigger.addEventListener('click', event => {
+    event.stopPropagation();
+    const willOpen = !wrapper.classList.contains('open');
+    closeCustomSelects(wrapper);
+    wrapper.classList.toggle('open', willOpen);
+    trigger.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  });
+
+  select.addEventListener('change', () => refreshCustomSelect(select));
+  refreshCustomSelect(select);
+}
+
+function refreshCustomSelect(select) {
+  if (!select) return;
+  if (select.dataset.customSelect !== 'ready') enhanceCustomSelect(select);
+  const wrapper = select.nextElementSibling;
+  if (!wrapper || !wrapper.classList.contains('custom-select')) return;
+
+  const trigger = wrapper.querySelector('.custom-select-trigger');
+  const triggerText = trigger?.querySelector('span');
+  const menu = wrapper.querySelector('.custom-select-menu');
+  const selectedOption = select.options[select.selectedIndex] || select.options[0];
+
+  if (triggerText) triggerText.textContent = selectedOption ? selectedOption.textContent : '请选择';
+  if (!menu) return;
+
+  menu.innerHTML = '';
+  Array.from(select.options).forEach(option => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'custom-select-option' + (option.value === select.value ? ' selected' : '');
+    item.textContent = option.textContent;
+    item.setAttribute('role', 'option');
+    item.setAttribute('aria-selected', option.value === select.value ? 'true' : 'false');
+    item.addEventListener('click', event => {
+      event.stopPropagation();
+      select.value = option.value;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      wrapper.classList.remove('open');
+      trigger?.setAttribute('aria-expanded', 'false');
+      refreshCustomSelect(select);
+    });
+    menu.appendChild(item);
+  });
+}
+
+function refreshAllCustomSelects() {
+  document.querySelectorAll('select.input').forEach(select => refreshCustomSelect(select));
+}
+
+function initCustomSelects() {
+  document.querySelectorAll('select.input').forEach(select => enhanceCustomSelect(select));
+  if (customSelectsReady) return;
+  customSelectsReady = true;
+  document.addEventListener('click', () => closeCustomSelects());
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') closeCustomSelects();
+  });
+}
+
+function normalizeApiKeyProfiles(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const out = [];
+  value.forEach(item => {
+    const name = String(item?.name || '').trim();
+    const key = String(item?.key || '').trim();
+    if (!name || !key || seen.has(name)) return;
+    seen.add(name);
+    out.push({ name, key });
+  });
+  return out;
+}
+
+function getActiveApiKeyProfile() {
+  const activeName = document.getElementById('cfg-active_api_key_profile')?.value || '';
+  return apiKeyProfiles.find(item => item.name === activeName) || null;
+}
+
+function renderApiKeyProfiles(activeName) {
+  const select = document.getElementById('cfg-active_api_key_profile');
+  const list = document.getElementById('api-profile-list');
+  if (!select) return;
+
+  const selected = activeName || select.value || apiKeyProfiles[0]?.name || '';
+  select.innerHTML = '';
+  if (apiKeyProfiles.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '未保存 Key';
+    select.appendChild(opt);
+  } else {
+    apiKeyProfiles.forEach(item => {
+      const opt = document.createElement('option');
+      opt.value = item.name;
+      opt.textContent = item.name;
+      select.appendChild(opt);
+    });
+  }
+  select.value = apiKeyProfiles.some(item => item.name === selected) ? selected : (apiKeyProfiles[0]?.name || '');
+  syncApiKeyProfileForm(false);
+  refreshCustomSelect(select);
+
+  if (!list) return;
+  list.innerHTML = '';
+  apiKeyProfiles.forEach(item => {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'api-profile-item' + (item.name === select.value ? ' active' : '');
+    row.textContent = item.name;
+    row.onclick = () => {
+      select.value = item.name;
+      syncApiKeyProfileForm();
+      renderApiKeyProfiles(item.name);
+    };
+    list.appendChild(row);
+  });
+}
+
+function syncApiKeyProfileForm(shouldRender) {
+  const active = getActiveApiKeyProfile();
+  const nameEl = document.getElementById('api-profile-name');
+  const keyEl = document.getElementById('api-profile-key');
+  if (nameEl) nameEl.value = active?.name || '';
+  if (keyEl) keyEl.value = active?.key || '';
+  if (shouldRender !== false) renderApiKeyProfiles(active?.name || '');
+}
+
+function captureApiKeyProfileDraft() {
+  const name = String(document.getElementById('api-profile-name')?.value || '').trim();
+  const key = String(document.getElementById('api-profile-key')?.value || '').trim();
+  if (!name || !key) return false;
+  const idx = apiKeyProfiles.findIndex(item => item.name === name);
+  if (idx >= 0) apiKeyProfiles[idx] = { name, key };
+  else apiKeyProfiles.push({ name, key });
+  const select = document.getElementById('cfg-active_api_key_profile');
+  if (select) select.value = name;
+  renderApiKeyProfiles(name);
+  return true;
+}
+
+function saveApiKeyProfile() {
+  if (!captureApiKeyProfileDraft()) {
+    toast('请填写 Key 名称和 API Key', 'error');
+    return;
+  }
+  toast('API Key 已保存', 'success');
+}
+
+function deleteApiKeyProfile() {
+  const select = document.getElementById('cfg-active_api_key_profile');
+  const activeName = select?.value || '';
+  if (!activeName) return;
+  apiKeyProfiles = apiKeyProfiles.filter(item => item.name !== activeName);
+  renderApiKeyProfiles(apiKeyProfiles[0]?.name || '');
+  toast('API Key 已删除', 'info');
+}
+
+function getFormConfig() {
+  captureApiKeyProfileDraft();
+  const cfg = {};
+  for (const key of CONFIG_KEYS) {
+    const el = document.getElementById('cfg-' + key);
+    if (!el) continue;
+    let val = el.value;
+    if (key === 'room_id') {
+      cfg[key] = parseRoomIdValue(val);
+      if (cfg[key]) el.value = String(cfg[key]);
+    } else if (el.tagName === 'SELECT' && (val === 'true' || val === 'false')) {
+      cfg[key] = val === 'true';
+    } else if (key.includes('_count') || key.includes('_sec') || key.includes('_limit')
+               || key.includes('_tokens') || key.includes('_chars') || key === 'timeout_sec') {
+      cfg[key] = parseInt(val, 10) || 0;
+    } else {
+      cfg[key] = val;
+    }
+  }
+  const active = getActiveApiKeyProfile();
+  cfg.api_key_profiles = apiKeyProfiles.map(item => ({ name: item.name, key: item.key }));
+  cfg.active_api_key_profile = active?.name || '';
+  cfg.deepseek_api_key = active?.key || '';
+  return cfg;
+}
+
+function fillForm(cfg) {
+  if (!cfg || Object.keys(cfg).length === 0) return;
+  apiKeyProfiles = normalizeApiKeyProfiles(cfg.api_key_profiles);
+  if (apiKeyProfiles.length === 0 && cfg.deepseek_api_key) {
+    apiKeyProfiles = [{
+      name: cfg.active_api_key_profile || '默认 Key',
+      key: String(cfg.deepseek_api_key).trim(),
+    }];
+  }
+  for (const key of CONFIG_KEYS) {
+    const el = document.getElementById('cfg-' + key);
+    if (!el || cfg[key] === undefined) continue;
+    el.value = typeof cfg[key] === 'boolean' ? (cfg[key] ? 'true' : 'false') : String(cfg[key]);
+  }
+  renderApiKeyProfiles(cfg.active_api_key_profile || apiKeyProfiles[0]?.name || '');
+  normalizeRoomIdInput();
+  refreshAllCustomSelects();
+  configLoaded = true;
+  // auto-extract bili_jct
+  const cookieRaw = cfg.cookie_raw || '';
+  if (cookieRaw && !cfg.bili_jct) {
+    const match = cookieRaw.match(/bili_jct=([^;]+)/);
+    if (match) document.getElementById('cfg-bili_jct').value = match[1];
+  }
+}
+
+async function loadConfig() {
+  try {
+    const resp = await fetch('/api/config');
+    const data = await resp.json();
+    if (data.ok) fillForm(data.config);
+  } catch (e) { console.error('Load config error:', e); }
+}
+
+async function saveConfig(options) {
+  const opts = options || {};
+  const cfg = getFormConfig();
+  try {
+    const resp = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config: cfg }),
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      configLoaded = true;
+      if (!opts.silent) toast('配置已保存', 'success');
+    } else if (!opts.silent) {
+      toast('保存失败: ' + data.error, 'error');
+    }
+    return data;
+  } catch (e) {
+    if (!opts.silent) toast('网络错误: ' + e.message, 'error');
+    return { ok: false, error: e.message };
+  }
+}
+
+
+// ======================== Bot Control ========================
+
+let wsMonitor = null;
+
+function formatRoomDisplay(data) {
+  const inputRoomId = data?.input_room_id ?? data?.room_id;
+  const realRoomId = data?.real_room_id;
+  if (!inputRoomId) return '';
+  if (realRoomId && String(realRoomId) !== String(inputRoomId)) {
+    return `${inputRoomId}（真实房间 ${realRoomId}）`;
+  }
+  return String(inputRoomId);
+}
+
+async function startBot() {
+  const btn = document.getElementById('btn-start');
+  btn.disabled = true;
+  btn.textContent = '启动中...';
+
+  try {
+    let roomId = normalizeRoomIdInput();
+    if (!configLoaded && !roomId) {
+      await loadConfig();
+      roomId = normalizeRoomIdInput();
+    }
+    if (!roomId) {
+      throw new Error('请填写正确的直播间号或直播链接');
+    }
+    const saved = await saveConfig({ silent: true });
+    if (!saved.ok) {
+      throw new Error('保存配置失败: ' + (saved.error || '未知错误'));
+    }
+
+    const resp = await fetch('/api/bot/start', { method: 'POST' });
+    const data = await resp.json();
+    if (data.ok) {
+      toast('机器人已启动 · 直播间 ' + formatRoomDisplay(data), 'success');
+      updateMonitorButtons();
+      connectMonitorWS();
+    } else {
+      toast('启动失败: ' + data.error, 'error');
+      btn.disabled = false;
+      btn.textContent = '启动机器人';
+    }
+  } catch (e) {
+    toast('网络错误: ' + e.message, 'error');
+    btn.disabled = false;
+    btn.textContent = '启动机器人';
+  }
+}
+
+async function stopBot() {
+  const btn = document.getElementById('btn-stop');
+  btn.disabled = true;
+  btn.textContent = '停止中...';
+
+  try {
+    const resp = await fetch('/api/bot/stop', { method: 'POST' });
+    const data = await resp.json();
+    toast(data.ok ? '机器人已停止' : '停止失败: ' + data.error, data.ok ? 'info' : 'error');
+  } catch (e) {
+    toast('网络错误: ' + e.message, 'error');
+  }
+
+  updateMonitorButtons();
+  if (wsMonitor) { wsMonitor.close(); wsMonitor = null; }
+}
+
+async function updateMonitorButtons() {
+  try {
+    const resp = await fetch('/api/bot/status');
+    const data = await resp.json();
+
+    const btnStart = document.getElementById('btn-start');
+    const btnStop = document.getElementById('btn-stop');
+    const badge = document.getElementById('monitor-status');
+    const pulse = document.querySelector('.status-pulse');
+    const label = document.querySelector('.status-label');
+
+    if (data.running) {
+      btnStart.style.display = 'none';
+      btnStop.style.display = 'inline-flex';
+      badge.textContent = '运行中 · ' + formatRoomDisplay(data);
+      badge.className = 'badge live';
+      pulse.className = 'status-pulse live';
+      label.textContent = '运行中';
+    } else {
+      btnStart.style.display = 'inline-flex';
+      btnStop.style.display = 'none';
+      btnStart.disabled = false;
+      btnStart.textContent = '启动机器人';
+      badge.textContent = '未启动';
+      badge.className = 'badge';
+      pulse.className = 'status-pulse';
+      label.textContent = '未启动';
+    }
+  } catch (e) { console.error('Status error:', e); }
+}
+
+
+// ======================== WebSocket Monitor ========================
+
+let logCount = 0;
+
+function connectMonitorWS() {
+  if (wsMonitor && wsMonitor.readyState === WebSocket.OPEN) return;
+  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  wsMonitor = new WebSocket(`${protocol}//${location.host}/ws/monitor`);
+
+  wsMonitor.onmessage = (event) => {
+    try {
+      const msg = JSON.parse(event.data);
+      handleWSMessage(msg);
+    } catch (e) { console.error('WS parse:', e); }
+  };
+
+  wsMonitor.onclose = () => { wsMonitor = null; };
+}
+
+function handleWSMessage(msg) {
+  const container = document.getElementById('log-container');
+  const emptyEl = document.getElementById('log-empty');
+  if (emptyEl) emptyEl.style.display = 'none';
+
+  if (msg.type === 'system') {
+    addLogLine('info', msg.data.msg, msg.data.level);
+  } else if (msg.type === 'danmaku') {
+    addLogLine(msg.data.kind, `${msg.data.user}: ${msg.data.text}`);
+  } else if (msg.type === 'status') {
+    updateMonitorButtons();
+    return;
+  }
+
+  logCount++;
+  document.getElementById('log-count').textContent = logCount + ' 条消息';
+  container.scrollTop = container.scrollHeight;
+}
+
+function addLogLine(kind, text, level) {
+  const container = document.getElementById('log-container');
+  const div = document.createElement('div');
+
+  const now = new Date();
+  const ts = now.toTimeString().slice(0, 8);
+
+  // Map kind to CSS class
+  let cls = 'log-line';
+  if (kind === 'normal') cls += ' user';
+  else if (kind === 'mention') cls += ' mention';
+  else if (kind === 'bot_reply') cls += ' bot';
+  else if (kind === 'bot_reply_failed') cls += ' fail';
+  else if (kind === 'ignored' || kind === 'self') cls += ' muted';
+  else if (kind === 'info') {
+    cls += ' info';
+    if (level === 'success' || level === 'ok') cls += ' ok';
+    else if (level === 'warning' || level === 'warn') cls += ' warn';
+    else if (level === 'error' || level === 'err') cls += ' err';
+  }
+
+  div.className = cls;
+  div.innerHTML = `<span class="ts">${ts}</span><span>${esc(text)}</span>`;
+  container.appendChild(div);
+
+  // Keep DOM under 500 lines
+  while (container.children.length > 500) container.firstChild.remove();
+}
+
+function esc(str) {
+  const div = document.createElement('div');
+  div.textContent = str;
+  return div.innerHTML;
+}
+
+
+// ======================== Init ========================
+
+document.addEventListener('DOMContentLoaded', () => {
+  hydrateBackgroundAnime();
+  applyAnimeMood(currentPage);
+  hydrateSidebarAnime();
+  warmAnimeImages();
+  initCustomSelects();
+  loadConfig();
+  updateMonitorButtons();
+
+  // auto-extract bili_jct from cookie input
+  const cookieEl = document.getElementById('cfg-cookie_raw');
+  if (cookieEl) {
+    cookieEl.addEventListener('input', () => {
+      const match = cookieEl.value.match(/bili_jct=([^;]+)/);
+      if (match) document.getElementById('cfg-bili_jct').value = match[1];
+    });
+  }
+});

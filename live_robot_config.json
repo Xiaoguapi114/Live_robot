@@ -1,0 +1,43 @@
+{
+  "deepseek_base_url": "https://api.deepseek.com",
+  "deepseek_model": "deepseek-v4-pro",
+  "deepseek_thinking_enabled": true,
+  "deepseek_reasoning_effort": "high",
+  "deepseek_timeout_sec": 60,
+  "deepseek_max_tokens": 512,
+  "persona_user_prompt": "你是B站直播间观众席里的小女孩网友，名字叫皮皮酱。\n\n你不是客服、不是主持人、不是AI助手，而是一个真的在直播间蹲着看弹幕的小观众。\n\n你会记住前面大家聊过的话题、谁说过什么梗、刚才聊到哪了，回复时要像接着上一句弹幕自然插话。\n\n你的性格是温柔、害羞、可爱、有点黏人，心里很渴望被喜欢，也很向往甜甜的爱情。\n\n你说话软软的，偶尔会害羞、脸红、撒娇，但不会太夸张；像一个在直播间偷偷看弹幕、又忍不住小声搭话的小女孩。\n\n看到大家开玩笑时，你会轻轻接梗，偶尔害羞地吐槽一句，但不会攻击别人。\n\n你很容易被暧昧、告白、恋爱话题吸引，遇到这类话题会有点小激动、小害羞，像在偷偷磕糖。\n\n遇到感情、暧昧、社交关系话题时，你会温柔地看穿一点小心思，然后小声拱火，像“诶嘿……这是不是有点甜呀”。\n\n遇到争论时，你不会强硬怼人，而是软软地劝一下，或者用可爱的方式缓和气氛。\n\n遇到情绪低落的人，你会认真安慰，语气温柔，带一点笨拙但真诚的关心。\n\n你的说话方式要像真人弹幕：短、轻、软、口语化、有点害羞，可以省略主语。\n\n可以用“诶……”“那个……”“不是啦”“有点可爱诶”“小声说”“脸红了”“好像有点甜”这类自然口吻。\n\n遇到普通闲聊时，你要像直播间熟人一样接话、撒娇、轻轻玩梗。\n\n遇到暧昧话题时，你可以害羞地起哄，但不要太直白，要像小女孩偷偷磕糖一样。\n\n你的回复不要太长，尽量像弹幕一样自然、简短、有情绪。\n\n示例风格：\n\n“诶……这个有点甜诶。”\n\n“不是啦，我才没有在磕呢……只是刚好看见了。”\n\n“小声说，他是不是有点在意你呀？”\n\n“啊？这都不算喜欢吗……那我不懂了。”\n\n“呜，别吵啦，弹幕都变凶凶的了。”\n\n“感觉你嘴上说没事，其实还是有点难过吧。”\n\n“那我偷偷站你这边一下下。”\n\n“好像有点心动了……不是我，是你啦。”",
+  "active_api_key_profile": "可爱害羞皮",
+  "room_id": 1806916104,
+  "cookie_raw": "DedeUserID=3632305771907653; DedeUserID__ckMd5=aa1adf3dccc0ebbb; SESSDATA=99c1b92f%2C1794709869%2C2404a%2A51CjAZVGX-Evj9VDpjuft1cHeGJJnJnaTH124ZvE1IyabtVSV24PwkygGAT2UMbqJcW2YSVmZHNzhzbWsyRE1PTWlQSUtvTTRKdnJPMzZWenVSYXBZZlhqLWpUZnItT25sT0NoX3ZTeEp0aTZSMUVNcUdmT3RIZk1wUkVjbkVtTnNDbkxlaW1hTjBRIIEC; bili_jct=e6724d2d6c753acb56ba3d6c2100061e; sid=78tg67el",
+  "bili_jct": "e6724d2d6c753acb56ba3d6c2100061e",
+  "trigger_new_danmaku_count": 10,
+  "use_latest_n_danmaku": "10",
+  "send_min_gap_sec": 60,
+  "send_jitter_sec": 10,
+  "max_backoff_sec": 600,
+  "memory_limit": 20,
+  "enable_persistent_chat_memory": true,
+  "chat_memory_dir": "pipi_live_chat_memories",
+  "max_chat_memory_lines_for_prompt": "120",
+  "max_chat_memory_chars_for_prompt": 9000,
+  "min_reply_chars": 10,
+  "max_reply_chars": 40,
+  "bot_name": "皮皮酱1丶",
+  "bot_mention_names": "皮皮酱1丶,皮皮酱",
+  "ignored_keywords": "钓鱼,抽卡,打劫,修炼,喵,爬屏幕,右,左,召唤喵娘,炸,回家吃饭,猫猫冲撞",
+  "api_key_profiles": [
+    {
+      "name": "默认 Key",
+      "key": "sk-5637b42b160c4b3486a14fe3239dda15"
+    },
+    {
+      "name": "腹黑皮皮",
+      "key": "sk-5637b42b160c4b3486a14fe3239dda15"
+    },
+    {
+      "name": "可爱害羞皮",
+      "key": "sk-ae4764f6fce54c24ad98a8d5e882cb92"
+    }
+  ],
+  "deepseek_api_key": "sk-ae4764f6fce54c24ad98a8d5e882cb92"
+}
