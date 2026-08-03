@@ -1063,6 +1063,21 @@ select.input option {
   background: rgba(40,199,246,0.1);
 }
 .monitor-empty p { font-family: var(--font); font-size: 13px; color: rgba(247,249,255,0.62); }
+.subtitle-toolbar { justify-content: flex-start; }
+.subtitle-toolbar .monitor-counter { margin-left: auto; }
+.subtitle-toolbar .btn { padding: 6px 10px; font-size: 12px; }
+.subtitle-line {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  padding: 7px 9px;
+  margin-bottom: 3px;
+  border-radius: 5px;
+  background: rgba(255,255,255,0.035);
+  line-height: 1.55;
+}
+.subtitle-time { color: rgba(247,249,255,0.46); font-size: 11px; white-space: nowrap; }
+.subtitle-text { color: #f7f9ff; word-break: break-word; }
 .log-line {
   padding: 4px 9px;
   border-radius: 5px;
@@ -1173,4 +1188,7 @@ select.input option {
     height: 96px;
   }
   .monitor-shell { height: calc(100vh - 300px); min-height: 320px; }
+  .subtitle-toolbar { flex-wrap: wrap; }
+  .subtitle-toolbar .monitor-counter { margin-left: 0; }
+  .subtitle-line { grid-template-columns: 1fr; gap: 3px; }
 }

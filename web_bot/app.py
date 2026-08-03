@@ -399,7 +399,7 @@ ANIME_REMOTE_PROVIDERS = (
 
 @app.get("/")
 async def index(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request})
+    return templates.TemplateResponse(request=request, name="index.html")
 
 
 # ======================== 二次元图片 ========================

@@ -33,6 +33,12 @@ const PAGE_MOOD = {
     soft: 'rgba(67,217,255,0.18)',
     fallback: 'linear-gradient(135deg, rgba(88,230,185,0.22), rgba(67,217,255,0.16))',
   },
+  asr: {
+    tag: 'waifu',
+    accent: '#ff8d70',
+    soft: 'rgba(255,209,102,0.16)',
+    fallback: 'linear-gradient(135deg, rgba(255,141,112,0.22), rgba(255,209,102,0.16))',
+  },
 };
 
 const animeImageCache = {};
@@ -235,6 +241,10 @@ function switchPage(page) {
 
   if (page === 'basic' || page === 'persona' || page === 'advanced') loadConfig();
   if (page === 'monitor') updateMonitorButtons();
+  if (page === 'asr') {
+    updateAsrControls();
+    connectAsrWS();
+  }
 }
 
 
@@ -841,6 +851,206 @@ function esc(str) {
 }
 
 
+// ======================== ASR Subtitles ========================
+
+let wsAsr = null;
+let asrSubtitleCount = 0;
+let asrReconnectTimer = null;
+let asrExplicitPageUnload = false;
+let asrRunning = false;
+
+function normalizeAsrRoomId(value) {
+  const text = String(value || '').trim();
+  if (/^\d+$/.test(text)) return Number(text) || 0;
+  const match = text.match(/^https?:\/\/(?:www\.)?live\.bilibili\.com\/(?:blanc\/)?(\d+)\/?(?:[?#].*)?$/i);
+  return match ? Number(match[1]) || 0 : 0;
+}
+
+function renderAsrStatus(data) {
+  const btnStart = document.getElementById('btn-asr-start');
+  const btnStop = document.getElementById('btn-asr-stop');
+  const badge = document.getElementById('asr-status');
+  if (!btnStart || !btnStop || !badge) return;
+
+  const state = String(data?.state || 'stopped');
+  const room = formatRoomDisplay(data);
+  asrRunning = Boolean(data?.running);
+  if (asrRunning) {
+    btnStart.style.display = 'none';
+    btnStop.style.display = 'inline-flex';
+    btnStop.disabled = false;
+    btnStop.textContent = '停止监听';
+    badge.textContent = room ? `监听中 · ${room}` : '监听中';
+    badge.className = 'badge live';
+  } else if (state === 'starting') {
+    btnStart.style.display = 'inline-flex';
+    btnStart.disabled = true;
+    btnStart.textContent = '启动中...';
+    btnStop.style.display = 'none';
+    badge.textContent = '启动中...';
+    badge.className = 'badge';
+  } else if (state === 'error') {
+    btnStart.style.display = 'inline-flex';
+    btnStart.disabled = false;
+    btnStart.textContent = '启动监听';
+    btnStop.style.display = 'none';
+    badge.textContent = '监听异常';
+    badge.className = 'badge';
+  } else {
+    btnStart.style.display = 'inline-flex';
+    btnStart.disabled = false;
+    btnStart.textContent = '启动监听';
+    btnStop.style.display = 'none';
+    badge.textContent = '未启动';
+    badge.className = 'badge';
+  }
+}
+
+async function updateAsrControls() {
+  try {
+    const response = await fetch('/api/asr/status');
+    if (!response.ok) throw new Error('读取监听状态失败');
+    const data = await response.json();
+    renderAsrStatus(data);
+    if (data.running) connectAsrWS();
+  } catch (error) {
+    console.error('ASR status error:', error);
+  }
+}
+
+async function startAsr() {
+  const input = document.getElementById('asr-room');
+  const roomId = normalizeAsrRoomId(input?.value);
+  if (!roomId) {
+    toast('请填写正确的直播间号或直播链接', 'error');
+    return;
+  }
+  input.value = String(roomId);
+  const btn = document.getElementById('btn-asr-start');
+  btn.disabled = true;
+  btn.textContent = '启动中...';
+
+  try {
+    const response = await fetch('/api/asr/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room_id: roomId }),
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.message || '启动监听失败');
+    renderAsrStatus({ ...data, running: data.state !== 'stopped' && data.state !== 'error' });
+    connectAsrWS();
+  } catch (error) {
+    toast(error.message || '启动监听失败', 'error');
+    renderAsrStatus({ state: 'stopped', running: false });
+  }
+}
+
+async function stopAsr() {
+  const btn = document.getElementById('btn-asr-stop');
+  btn.disabled = true;
+  btn.textContent = '停止中...';
+  try {
+    const response = await fetch('/api/asr/stop', { method: 'POST' });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.message || '停止监听失败');
+    renderAsrStatus(data);
+  } catch (error) {
+    toast(error.message || '停止监听失败', 'error');
+    btn.disabled = false;
+    btn.textContent = '停止监听';
+  }
+}
+
+function connectAsrWS() {
+  if (wsAsr && (wsAsr.readyState === WebSocket.OPEN || wsAsr.readyState === WebSocket.CONNECTING)) return;
+  if (asrReconnectTimer) {
+    clearTimeout(asrReconnectTimer);
+    asrReconnectTimer = null;
+  }
+  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  wsAsr = new WebSocket(`${protocol}//${location.host}/ws/asr`);
+  wsAsr.onmessage = event => {
+    try {
+      handleAsrMessage(JSON.parse(event.data));
+    } catch (error) {
+      console.error('ASR WebSocket parse error:', error);
+    }
+  };
+  wsAsr.onclose = () => {
+    wsAsr = null;
+    if (!asrExplicitPageUnload && (currentPage === 'asr' || asrRunning) && !asrReconnectTimer) {
+      asrReconnectTimer = setTimeout(() => {
+        asrReconnectTimer = null;
+        connectAsrWS();
+      }, 1000);
+    }
+  };
+}
+
+function handleAsrMessage(message) {
+  if (message?.type === 'asr_status') {
+    renderAsrStatus(message.data);
+  } else if (message?.type === 'transcript') {
+    appendSubtitle(message.data);
+  } else if (message?.type === 'asr_system' && message.data?.message) {
+    toast(message.data.message, message.data.retryable ? 'info' : 'error');
+  }
+}
+
+function formatSubtitleTime(milliseconds) {
+  const seconds = Math.max(0, Math.floor(Number(milliseconds) / 1000) || 0);
+  return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function subtitleLatency(createdAt) {
+  const receivedAt = Date.parse(createdAt || '');
+  if (!Number.isFinite(receivedAt)) return '实时';
+  return `延迟 ${Math.max(0, (Date.now() - receivedAt) / 1000).toFixed(1)}s`;
+}
+
+function appendSubtitle(data) {
+  const container = document.getElementById('subtitle-container');
+  const empty = document.getElementById('subtitle-empty');
+  if (!container) return;
+  if (empty) empty.style.display = 'none';
+
+  const line = document.createElement('div');
+  line.className = 'subtitle-line';
+  const timestamp = document.createElement('span');
+  timestamp.className = 'subtitle-time';
+  timestamp.textContent = `${formatSubtitleTime(data?.start_ms)}–${formatSubtitleTime(data?.end_ms)} · ${subtitleLatency(data?.created_at)}`;
+  const text = document.createElement('span');
+  text.className = 'subtitle-text';
+  text.textContent = String(data?.text || '');
+  line.append(timestamp, text);
+  container.appendChild(line);
+  asrSubtitleCount += 1;
+  while (asrSubtitleCount > 500) {
+    container.querySelector('.subtitle-line')?.remove();
+    asrSubtitleCount -= 1;
+  }
+  document.getElementById('subtitle-count').textContent = `${asrSubtitleCount} 条字幕`;
+  container.scrollTop = container.scrollHeight;
+}
+
+function clearSubtitles() {
+  const container = document.getElementById('subtitle-container');
+  if (!container) return;
+  container.querySelectorAll('.subtitle-line').forEach(line => line.remove());
+  asrSubtitleCount = 0;
+  document.getElementById('subtitle-count').textContent = '0 条字幕';
+  const empty = document.getElementById('subtitle-empty');
+  if (empty) empty.style.display = 'flex';
+}
+
+window.addEventListener('beforeunload', () => {
+  asrExplicitPageUnload = true;
+  if (asrReconnectTimer) clearTimeout(asrReconnectTimer);
+  if (wsAsr) wsAsr.close();
+});
+
+
 // ======================== Init ========================
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -851,6 +1061,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initCustomSelects();
   loadConfig();
   updateMonitorButtons();
+  updateAsrControls();
 
   // auto-extract bili_jct from cookie input
   const cookieEl = document.getElementById('cfg-cookie_raw');
