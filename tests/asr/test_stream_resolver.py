@@ -154,6 +154,21 @@ def test_resolver_falls_back_to_hls_when_flv_is_unavailable(live_session, play_i
     assert result.stream_url == "https://fallback.invalid/live-bvc/fallback.m4s?token=fallback"
 
 
+def test_resolver_skips_malformed_host_and_uses_valid_fallback(live_session, play_info):
+    streams = play_info["data"]["playurl_info"]["playurl"]["stream"]
+    streams[1]["format"][0]["codec"][0]["url_info"][0]["host"] = (
+        "https://[token=synthetic-secret]"
+    )
+    live_session.play_info = FakeResponse(play_info)
+
+    result = resolve_stream(123456, session=live_session)
+
+    assert result.protocol == "http_hls"
+    assert result.format == "fmp4"
+    assert result.codec == "hev"
+    assert result.stream_url == "https://fallback.invalid/live-bvc/fallback.m4s?token=fallback"
+
+
 def test_resolver_rejects_invalid_room_ids_without_http_requests(live_session):
     with pytest.raises(StreamResolutionError) as exc:
         resolve_stream("not-a-room", session=live_session)
