@@ -855,6 +855,7 @@ function esc(str) {
 
 let wsAsr = null;
 let asrSubtitleCount = 0;
+let asrTranscriptIds = new Set();
 let asrReconnectTimer = null;
 let asrExplicitPageUnload = false;
 let asrRunning = false;
@@ -874,21 +875,32 @@ function renderAsrStatus(data) {
 
   const state = String(data?.state || 'stopped');
   const room = formatRoomDisplay(data);
-  asrRunning = Boolean(data?.running);
-  if (asrRunning) {
-    btnStart.style.display = 'none';
-    btnStop.style.display = 'inline-flex';
-    btnStop.disabled = false;
-    btnStop.textContent = '停止监听';
-    badge.textContent = room ? `监听中 · ${room}` : '监听中';
-    badge.className = 'badge live';
-  } else if (state === 'starting') {
+  asrRunning = data?.running === undefined
+    ? !['stopped', 'error'].includes(state)
+    : Boolean(data.running);
+  if (state === 'starting') {
+    asrRunning = true;
     btnStart.style.display = 'inline-flex';
     btnStart.disabled = true;
     btnStart.textContent = '启动中...';
     btnStop.style.display = 'none';
     badge.textContent = '启动中...';
     badge.className = 'badge';
+  } else if (state === 'stopping') {
+    asrRunning = true;
+    btnStart.style.display = 'none';
+    btnStop.style.display = 'inline-flex';
+    btnStop.disabled = true;
+    btnStop.textContent = '停止中...';
+    badge.textContent = '停止中...';
+    badge.className = 'badge';
+  } else if (asrRunning) {
+    btnStart.style.display = 'none';
+    btnStop.style.display = 'inline-flex';
+    btnStop.disabled = false;
+    btnStop.textContent = '停止监听';
+    badge.textContent = room ? `监听中 · ${room}` : '监听中';
+    badge.className = 'badge live';
   } else if (state === 'error') {
     btnStart.style.display = 'inline-flex';
     btnStart.disabled = false;
@@ -938,7 +950,8 @@ async function startAsr() {
     });
     const data = await response.json();
     if (!response.ok || !data.ok) throw new Error(data.message || '启动监听失败');
-    renderAsrStatus({ ...data, running: data.state !== 'stopped' && data.state !== 'error' });
+    clearSubtitles();
+    renderAsrStatus(data);
     connectAsrWS();
   } catch (error) {
     toast(error.message || '启动监听失败', 'error');
@@ -1013,10 +1026,13 @@ function appendSubtitle(data) {
   const container = document.getElementById('subtitle-container');
   const empty = document.getElementById('subtitle-empty');
   if (!container) return;
+  const transcriptId = String(data?.id ?? '');
+  if (!transcriptId || asrTranscriptIds.has(transcriptId)) return;
   if (empty) empty.style.display = 'none';
 
   const line = document.createElement('div');
   line.className = 'subtitle-line';
+  line.dataset.subtitleId = transcriptId;
   const timestamp = document.createElement('span');
   timestamp.className = 'subtitle-time';
   timestamp.textContent = `${formatSubtitleTime(data?.start_ms)}–${formatSubtitleTime(data?.end_ms)} · ${subtitleLatency(data?.created_at)}`;
@@ -1025,9 +1041,13 @@ function appendSubtitle(data) {
   text.textContent = String(data?.text || '');
   line.append(timestamp, text);
   container.appendChild(line);
+  asrTranscriptIds.add(transcriptId);
   asrSubtitleCount += 1;
   while (asrSubtitleCount > 500) {
-    container.querySelector('.subtitle-line')?.remove();
+    const oldest = container.querySelector('.subtitle-line');
+    if (!oldest) break;
+    asrTranscriptIds.delete(oldest.dataset.subtitleId);
+    oldest.remove();
     asrSubtitleCount -= 1;
   }
   document.getElementById('subtitle-count').textContent = `${asrSubtitleCount} 条字幕`;
@@ -1039,6 +1059,7 @@ function clearSubtitles() {
   if (!container) return;
   container.querySelectorAll('.subtitle-line').forEach(line => line.remove());
   asrSubtitleCount = 0;
+  asrTranscriptIds.clear();
   document.getElementById('subtitle-count').textContent = '0 条字幕';
   const empty = document.getElementById('subtitle-empty');
   if (empty) empty.style.display = 'flex';
