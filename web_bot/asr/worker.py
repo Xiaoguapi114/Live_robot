@@ -29,6 +29,7 @@ INFERENCE_QUEUE_CAPACITY = 2
 BACKPRESSURE_WARNING_SECONDS = 30.0
 RETRY_DELAYS = (1, 2, 4, 8, 15, 30)
 PROCESS_WAIT_SECONDS = 2.0
+_BROWSER_USER_AGENT = "Mozilla/5.0"
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,8 @@ def build_ffmpeg_args(executable: str, stream_url: str, referer: str) -> list[st
         "4xx,5xx",
         "-reconnect_delay_max",
         "5",
+        "-user_agent",
+        _BROWSER_USER_AGENT,
         "-headers",
         f"Referer: {referer}\r\n",
         "-i",

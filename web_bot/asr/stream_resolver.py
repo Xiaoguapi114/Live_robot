@@ -13,6 +13,7 @@ from .protocol import redact_sensitive
 ROOM_INIT_URL = "https://api.live.bilibili.com/room/v1/Room/room_init"
 PLAY_INFO_URL = "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo"
 REQUEST_TIMEOUT = (5, 10)
+_BROWSER_USER_AGENT = "Mozilla/5.0"
 PLAY_INFO_PARAMS = {
     "protocol": "0,1",
     "format": "0,1,2",
@@ -54,6 +55,7 @@ def resolve_stream(
         raise _resolution_error("invalid_room_id", "room id is invalid")
 
     http = session or requests.Session()
+    http.headers["User-Agent"] = _BROWSER_USER_AGENT
     if cookie:
         http.headers["Cookie"] = cookie
 
@@ -180,7 +182,14 @@ def _build_stream_url(codec_info: dict[str, Any]) -> str | None:
             continue
         if not _is_canonical_http_origin(host):
             continue
-        if "?" in base_url or "#" in base_url or "#" in extra:
+        if "#" in base_url or "#" in extra:
+            continue
+        if "?" in base_url and (
+            base_url.count("?") != 1
+            or not base_url.endswith("?")
+            or not extra
+            or extra.startswith("?")
+        ):
             continue
         return f"{host}/{base_url.lstrip('/')}" + extra
     return None

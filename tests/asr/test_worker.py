@@ -114,6 +114,19 @@ def test_ffmpeg_args_emit_expected_pcm_without_cookie():
     assert "shell" not in args
 
 
+def test_ffmpeg_args_use_browser_user_agent_required_by_bilibili_cdn():
+    args = build_ffmpeg_args(
+        "ffmpeg",
+        "https://cdn.invalid/live.flv?token=x",
+        "https://live.bilibili.com/123",
+    )
+
+    input_index = args.index("-i")
+    user_agent_index = args.index("-user_agent")
+    assert user_agent_index < input_index
+    assert args[user_agent_index + 1].startswith("Mozilla/5.0")
+
+
 def test_ffmpeg_diagnostic_redacts_stream_query():
     source = b"HTTP error for https://cdn.invalid/live.flv?token=secret&expires=9\n"
 

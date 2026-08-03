@@ -83,6 +83,39 @@ def test_resolver_prefers_http_flv_and_builds_url(live_session):
     ]
 
 
+def test_resolver_identifies_room_when_bilibili_requires_browser_user_agent(live_session):
+    live_session.headers["User-Agent"] = "python-requests/2.x"
+    original_get = live_session.get
+
+    def get_with_bilibili_header_check(url, params, timeout):
+        if not live_session.headers.get("User-Agent", "").startswith("Mozilla/5.0"):
+            return FakeResponse({}, status_code=412)
+        return original_get(url, params, timeout)
+
+    live_session.get = get_with_bilibili_header_check
+
+    result = resolve_stream(123456, session=live_session)
+
+    assert result.real_room_id == 654321
+
+
+def test_resolver_builds_current_bilibili_trailing_query_delimiter_shape(
+    live_session, play_info
+):
+    codec = play_info["data"]["playurl_info"]["playurl"]["stream"][1]["format"][0][
+        "codec"
+    ][0]
+    codec["base_url"] = "/live-bvc/stream.flv?"
+    codec["url_info"][0]["extra"] = "expires=1&token=fixture"
+    live_session.play_info = FakeResponse(play_info)
+
+    result = resolve_stream(123456, session=live_session)
+
+    assert result.stream_url == (
+        "https://example.invalid/live-bvc/stream.flv?expires=1&token=fixture"
+    )
+
+
 @pytest.mark.parametrize(
     ("room_id", "expected"),
     [
