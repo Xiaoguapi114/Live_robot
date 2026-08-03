@@ -111,12 +111,15 @@ def _positive_int(value: object) -> int | None:
 
 
 def _get_api_data(http: Any, url: str, params: dict[str, object]) -> dict[str, Any]:
+    request_error = None
     try:
         response = http.get(url, params=params, timeout=REQUEST_TIMEOUT)
         response.raise_for_status()
         payload = response.json()
-    except Exception as exc:
-        raise _resolution_error("stream_resolve_failed", "stream request failed") from exc
+    except Exception:
+        request_error = _resolution_error("stream_resolve_failed", "stream request failed")
+    if request_error is not None:
+        raise request_error
     if not isinstance(payload, dict) or payload.get("code") != 0:
         raise _resolution_error("stream_resolve_failed", "stream service rejected the request")
     data = payload.get("data")
@@ -183,6 +186,7 @@ def _build_stream_url(codec_info: dict[str, Any]) -> str | None:
         if (
             parsed.scheme not in {"http", "https"}
             or not parsed.netloc
+            or not parsed.hostname
             or parsed.path
             or parsed.query
             or parsed.fragment

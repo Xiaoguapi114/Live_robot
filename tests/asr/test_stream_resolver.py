@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import traceback
 
 import pytest
 
@@ -177,6 +178,7 @@ def test_resolver_skips_malformed_host_and_uses_valid_fallback(live_session, pla
         ("https://example.invalid/unexpected-path", "unexpected-path"),
         ("https://example.invalid?token=query-secret", "query-secret"),
         ("https://synthetic-user@example.invalid", "synthetic-user"),
+        ("https://:80", ":80"),
     ],
 )
 def test_resolver_skips_non_origin_hosts_and_uses_valid_fallback(
@@ -193,6 +195,24 @@ def test_resolver_skips_non_origin_hosts_and_uses_valid_fallback(
     assert result.codec == "hev"
     assert result.stream_url == "https://fallback.invalid/live-bvc/fallback.m4s?token=fallback"
     assert rejected_value not in result.stream_url
+
+
+def test_resolver_hides_transport_exception_chain_details():
+    class TransportFailingSession:
+        headers = {}
+
+        def get(self, url, params, timeout):
+            raise RuntimeError("https://transport.invalid/?token=transport-secret")
+
+    with pytest.raises(StreamResolutionError) as exc:
+        resolve_stream(123456, session=TransportFailingSession())
+
+    rendered = "".join(traceback.format_exception(exc.value))
+    assert exc.value.code == "stream_resolve_failed"
+    assert exc.value.__cause__ is None
+    assert exc.value.__context__ is None
+    assert "transport-secret" not in rendered
+    assert "token=" not in rendered
 
 
 def test_resolver_rejects_invalid_room_ids_without_http_requests(live_session):
