@@ -177,9 +177,18 @@ def _build_stream_url(codec_info: dict[str, Any]) -> str | None:
             continue
         try:
             parsed = urlsplit(host)
+            parsed.port
         except ValueError:
             continue
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.query:
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
             continue
         if "?" in base_url or "#" in base_url or "#" in extra:
             continue

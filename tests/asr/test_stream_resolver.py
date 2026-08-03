@@ -169,6 +169,32 @@ def test_resolver_skips_malformed_host_and_uses_valid_fallback(live_session, pla
     assert result.stream_url == "https://fallback.invalid/live-bvc/fallback.m4s?token=fallback"
 
 
+@pytest.mark.parametrize(
+    ("host", "rejected_value"),
+    [
+        ("https://example.invalid#token=fragment-secret", "fragment-secret"),
+        ("https://example.invalid:99999", "99999"),
+        ("https://example.invalid/unexpected-path", "unexpected-path"),
+        ("https://example.invalid?token=query-secret", "query-secret"),
+        ("https://synthetic-user@example.invalid", "synthetic-user"),
+    ],
+)
+def test_resolver_skips_non_origin_hosts_and_uses_valid_fallback(
+    host, rejected_value, live_session, play_info
+):
+    streams = play_info["data"]["playurl_info"]["playurl"]["stream"]
+    streams[1]["format"][0]["codec"][0]["url_info"][0]["host"] = host
+    live_session.play_info = FakeResponse(play_info)
+
+    result = resolve_stream(123456, session=live_session)
+
+    assert result.protocol == "http_hls"
+    assert result.format == "fmp4"
+    assert result.codec == "hev"
+    assert result.stream_url == "https://fallback.invalid/live-bvc/fallback.m4s?token=fallback"
+    assert rejected_value not in result.stream_url
+
+
 def test_resolver_rejects_invalid_room_ids_without_http_requests(live_session):
     with pytest.raises(StreamResolutionError) as exc:
         resolve_stream("not-a-room", session=live_session)
