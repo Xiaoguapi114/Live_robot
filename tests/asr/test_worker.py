@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import numpy
 import pytest
 
+from web_bot.asr import worker
 from web_bot.asr.stream_resolver import ResolvedStream, StreamResolutionError
 from web_bot.asr.worker import (
     WorkerSettings,
@@ -260,6 +261,70 @@ def test_run_session_uses_interruptible_exact_reconnect_backoff():
     assert emitted[-1]["type"] == "stopped"
 
 
+def test_transcript_timestamps_continue_after_reconnect():
+    class ImmediateRetryEvent(threading.Event):
+        def wait(self, timeout=None):
+            return self.is_set()
+
+    stop_event = ImmediateRetryEvent()
+    emitted = []
+    processes = [
+        FakeProcess(pcm=struct.pack("<h", 1) * (16_000 * 4)),
+        FakeProcess(pcm=struct.pack("<h", 2) * (16_000 * 4)),
+    ]
+    transcribe_count = 0
+    first_samples = []
+
+    def ffmpeg_factory(args):
+        return processes.pop(0)
+
+    class ReconnectingModel:
+        def transcribe(self, audio, **kwargs):
+            nonlocal transcribe_count
+            transcribe_count += 1
+            first_samples.append(float(audio[0]))
+            if transcribe_count == 2:
+                stop_event.set()
+            return [SimpleNamespace(text=f"第{transcribe_count}段")], None
+
+    run_session(
+        {"room_id": 123, "cookie": ""},
+        stop_event,
+        emitted.append,
+        lambda room_id, cookie="": resolved_stream(),
+        ffmpeg_factory,
+        ReconnectingModel,
+    )
+
+    transcripts = [message["data"] for message in emitted if message["type"] == "transcript"]
+    assert [item["id"] for item in transcripts] == [1, 2]
+    assert [item["start_ms"] for item in transcripts] == [0, 4000]
+    assert [item["end_ms"] for item in transcripts] == [4000, 8000]
+    assert first_samples == pytest.approx([1 / 32768, 2 / 32768])
+
+
+def test_stop_during_stream_resolution_does_not_launch_ffmpeg():
+    stop_event = threading.Event()
+    emitted = []
+    ffmpeg_calls = []
+
+    def resolver(room_id, cookie=""):
+        stop_event.set()
+        return resolved_stream()
+
+    run_session(
+        {"room_id": 123, "cookie": ""},
+        stop_event,
+        emitted.append,
+        resolver,
+        lambda args: ffmpeg_calls.append(args),
+        lambda: SimpleNamespace(transcribe=lambda *args, **kwargs: ([], None)),
+    )
+
+    assert ffmpeg_calls == []
+    assert emitted[-1]["type"] == "stopped"
+
+
 def test_backpressure_warning_is_throttled_across_reconnects(monkeypatch):
     class ImmediateRetryEvent(threading.Event):
         def wait(self, timeout=None):
@@ -365,3 +430,26 @@ def test_stop_during_model_load_does_not_connect_or_resolve():
         ("status", "loading_model"),
         ("stopped", None),
     ]
+
+
+def test_malformed_post_start_control_sets_protocol_error_terminal_reason():
+    stop_event = threading.Event()
+    control_errors = queue.Queue()
+    emitted = []
+
+    worker._control_reader(io.BytesIO(b"{malformed}\n"), stop_event, control_errors)
+    run_session(
+        {"room_id": 123, "cookie": ""},
+        stop_event,
+        emitted.append,
+        model_factory=lambda: pytest.fail("model must not load after protocol error"),
+        control_errors=control_errors,
+    )
+
+    errors = [message for message in emitted if message["type"] == "error"]
+    assert [message["data"]["code"] for message in errors] == ["worker_protocol_error"]
+    assert emitted[-1] == {
+        "version": 1,
+        "type": "stopped",
+        "data": {"reason": "worker_protocol_error"},
+    }

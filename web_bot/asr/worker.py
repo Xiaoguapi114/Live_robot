@@ -15,7 +15,13 @@ import numpy
 
 from .protocol import ProtocolError, decode_message, encode_message, make_message, redact_sensitive
 from .stream_resolver import StreamResolutionError, resolve_stream
-from .transcript import PCM_SAMPLE_RATE, WINDOW_SECONDS, PcmWindowAssembler, TranscriptAccumulator
+from .transcript import (
+    PCM_SAMPLE_RATE,
+    PCM_SAMPLE_WIDTH,
+    WINDOW_SECONDS,
+    PcmWindowAssembler,
+    TranscriptAccumulator,
+)
 
 
 PCM_READ_BYTES = 32_768
@@ -130,6 +136,13 @@ def run_session(
     stderr_thread = None
     stopped_reason = "user_requested"
 
+    def consume_control_error() -> bool:
+        nonlocal stopped_reason
+        if not _drain_control_errors(control_errors, emit):
+            return False
+        stopped_reason = "worker_protocol_error"
+        return True
+
     try:
         room_id = _room_id(start_data.get("room_id"))
         if room_id is None:
@@ -141,7 +154,7 @@ def run_session(
             cookie = ""
 
         _emit_status(emit, "loading_model", "正在加载语音模型")
-        if _drain_control_errors(control_errors, emit) or stop_event.is_set():
+        if consume_control_error() or stop_event.is_set():
             return
         try:
             model = model_factory()
@@ -150,8 +163,7 @@ def run_session(
             _emit_error(emit, "model_load_failed", "语音模型加载失败", False)
             stopped_reason = "model_load_failed"
             return
-        if _drain_control_errors(control_errors, emit):
-            stopped_reason = "worker_protocol_error"
+        if consume_control_error():
             return
         if stop_event.is_set():
             return
@@ -161,9 +173,10 @@ def run_session(
         retry_index = 0
         reconnecting = False
         last_backpressure_warning = None
+        session_pcm_samples = 0
 
         while not stop_event.is_set():
-            if _drain_control_errors(control_errors, emit):
+            if consume_control_error():
                 break
 
             try:
@@ -180,6 +193,11 @@ def run_session(
                 if interrupted:
                     break
                 continue
+
+            if consume_control_error():
+                break
+            if stop_event.is_set():
+                break
 
             args = build_ffmpeg_args(
                 "ffmpeg",
@@ -209,6 +227,8 @@ def run_session(
             stream_eof = threading.Event()
             backpressure = threading.Event()
             assembler = PcmWindowAssembler()
+            capture_state = {"pcm_bytes": 0}
+            timeline_offset_ms = session_pcm_samples * 1000 // PCM_SAMPLE_RATE
             reader_thread = threading.Thread(
                 target=_read_pcm,
                 args=(
@@ -219,6 +239,8 @@ def run_session(
                     first_audio,
                     stream_eof,
                     backpressure,
+                    timeline_offset_ms,
+                    capture_state,
                 ),
                 name="asr-pcm-reader",
                 daemon=True,
@@ -235,7 +257,7 @@ def run_session(
             running_emitted = False
             try:
                 while not stop_event.is_set():
-                    if _drain_control_errors(control_errors, emit):
+                    if consume_control_error():
                         break
                     if first_audio.is_set() and not running_emitted:
                         _emit_status(emit, "running", "正在监听直播语音")
@@ -290,6 +312,7 @@ def run_session(
                 _cleanup_process(process)
                 _join_thread(reader_thread)
                 _join_thread(stderr_thread)
+                session_pcm_samples += capture_state["pcm_bytes"] // PCM_SAMPLE_WIDTH
                 process = None
                 reader_thread = None
                 stderr_thread = None
@@ -308,7 +331,7 @@ def run_session(
             _cleanup_process(process)
         _join_thread(reader_thread)
         _join_thread(stderr_thread)
-        _drain_control_errors(control_errors, emit)
+        consume_control_error()
         emit(make_message("stopped", {"reason": stopped_reason}))
 
 
@@ -320,6 +343,8 @@ def _read_pcm(
     first_audio: threading.Event,
     stream_eof: threading.Event,
     backpressure: threading.Event,
+    timeline_offset_ms: int,
+    capture_state: dict[str, int],
 ) -> None:
     stdout = getattr(process, "stdout", None)
     try:
@@ -329,9 +354,10 @@ def _read_pcm(
             chunk = stdout.read(PCM_READ_BYTES)
             if not chunk:
                 return
+            capture_state["pcm_bytes"] += len(chunk)
             first_audio.set()
-            for window in assembler.feed(chunk):
-                if put_latest(inference_queue, window):
+            for start_ms, window in assembler.feed(chunk):
+                if put_latest(inference_queue, (timeline_offset_ms + start_ms, window)):
                     backpressure.set()
     except (OSError, ValueError):
         return
