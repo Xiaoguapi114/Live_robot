@@ -70,7 +70,9 @@ class AsrManager:
         )
         self._lifecycle_lock = asyncio.Lock()
         self._session: _Session | None = None
+        self._startup_controller: ProcessTreeController | None = None
         self._detached_sink_tasks: set[asyncio.Future] = set()
+        self._sink_drop_warning_emitted = False
 
         self._state = "stopped"
         self._room_id: int | None = None
@@ -92,7 +94,10 @@ class AsrManager:
         session = self._session
         return {
             "ok": True,
-            "running": bool(session is not None and session.process.returncode is None),
+            "running": bool(
+                self._startup_controller is not None
+                or (session is not None and session.process.returncode is None)
+            ),
             "state": self._state,
             "room_id": self._room_id,
             "real_room_id": self._real_room_id,
@@ -105,6 +110,12 @@ class AsrManager:
             raise ValueError("room_id must be a positive integer")
 
         async with self._lifecycle_lock:
+            if self._startup_controller is not None:
+                if not await self._terminate_startup_controller(
+                    self._startup_controller
+                ):
+                    return self._cleanup_failure_result()
+                self._startup_controller = None
             active = self._session
             if active is not None and active.process.returncode is None:
                 return {
@@ -120,8 +131,14 @@ class AsrManager:
             controller = ProcessTreeController()
             try:
                 process = await controller.spawn(*self._worker_argv)
-            except BaseException:
-                await self._terminate_startup_controller(controller)
+            except BaseException as error:
+                self._startup_controller = controller
+                if not await self._terminate_startup_controller(controller):
+                    self._record_startup_cleanup_failure()
+                    if isinstance(error, asyncio.CancelledError):
+                        raise
+                    raise RuntimeError("ASR worker startup cleanup failed") from None
+                self._startup_controller = None
                 self._state = "stopped"
                 self._last_error = self._safe_error(
                     "worker_start_failed", "语音工作进程启动失败"
@@ -129,7 +146,11 @@ class AsrManager:
                 raise
 
             if process.stdin is None or process.stdout is None or process.stderr is None:
-                await self._terminate_startup_controller(controller)
+                self._startup_controller = controller
+                if not await self._terminate_startup_controller(controller):
+                    self._record_startup_cleanup_failure()
+                    raise RuntimeError("ASR worker startup cleanup failed") from None
+                self._startup_controller = None
                 self._state = "stopped"
                 self._last_error = self._safe_error(
                     "worker_start_failed", "语音工作进程管道不可用"
@@ -179,6 +200,13 @@ class AsrManager:
         async with self._lifecycle_lock:
             session = self._session
             if session is None:
+                if self._startup_controller is not None:
+                    if not await self._terminate_startup_controller(
+                        self._startup_controller
+                    ):
+                        self._record_startup_cleanup_failure()
+                        return self._cleanup_failure_result()
+                    self._startup_controller = None
                 self._state = "stopped"
                 return {"ok": True, "state": "stopped", "room_id": self._room_id}
 
@@ -467,6 +495,13 @@ class AsrManager:
                     return
                 if not self._is_active(session):
                     continue
+                if self._detached_sink_tasks:
+                    if not self._sink_drop_warning_emitted:
+                        LOGGER.warning(
+                            "Dropping ASR events while a timed-out sink call remains active"
+                        )
+                        self._sink_drop_warning_emitted = True
+                    continue
                 delivery: asyncio.Future | None = None
                 try:
                     delivery = asyncio.ensure_future(
@@ -516,11 +551,13 @@ class AsrManager:
     @staticmethod
     async def _terminate_startup_controller(
         controller: ProcessTreeController,
-    ) -> None:
+    ) -> bool:
         try:
             await controller.terminate(grace_seconds=0.0)
         except Exception as error:
             LOGGER.warning("ASR process cleanup failed: %s", type(error).__name__)
+            return False
+        return True
 
     async def _finish_session(
         self, session: _Session, exclude: asyncio.Task | None = None
@@ -573,12 +610,22 @@ class AsrManager:
             "error": "worker_cleanup_failed",
         }
 
+    def _record_startup_cleanup_failure(self) -> None:
+        self._state = "error"
+        self._last_error = self._safe_error(
+            "worker_cleanup_failed",
+            "语音工作进程清理失败",
+            retryable=True,
+        )
+
     def _track_detached_sink(self, task: asyncio.Future) -> None:
         self._detached_sink_tasks.add(task)
         task.add_done_callback(self._detached_sink_done)
 
     def _detached_sink_done(self, task: asyncio.Future) -> None:
         self._detached_sink_tasks.discard(task)
+        if not self._detached_sink_tasks:
+            self._sink_drop_warning_emitted = False
         self._consume_task_result(task)
 
     @staticmethod

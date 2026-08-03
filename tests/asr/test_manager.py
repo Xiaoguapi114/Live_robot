@@ -92,6 +92,21 @@ class FailingCleanupController(FakeController):
         self.process.finish()
 
 
+class StartupFailingController(FakeController):
+    def __init__(self):
+        super().__init__()
+        self.fail_cleanup = True
+
+    async def spawn(self, *argv):
+        raise RuntimeError("SESSDATA=spawn-exception-secret")
+
+    async def terminate(self, grace_seconds=3.0):
+        self.terminate_calls += 1
+        if self.fail_cleanup:
+            raise RuntimeError("Bearer startup-cleanup-secret")
+        self.process.finish()
+
+
 @pytest.mark.asyncio
 async def test_manager_start_receives_events_and_stop_is_complete():
     events = []
@@ -319,6 +334,43 @@ async def test_cleanup_failure_retains_live_child_ownership_and_reports_error(mo
 
 
 @pytest.mark.asyncio
+async def test_startup_cleanup_failures_retain_controller_for_shutdown_retry(monkeypatch):
+    StartupFailingController.instances.clear()
+    monkeypatch.setattr(
+        manager_module, "ProcessTreeController", StartupFailingController
+    )
+    manager = AsrManager(lambda event: asyncio.sleep(0), worker_argv=["fake-worker"])
+
+    with pytest.raises(RuntimeError, match="startup cleanup failed") as raised:
+        await manager.start(123456)
+    controller = StartupFailingController.instances[0]
+
+    first_stop = await manager.stop()
+    assert first_stop == {
+        "ok": False,
+        "state": "error",
+        "room_id": None,
+        "error": "worker_cleanup_failed",
+    }
+    assert controller.terminate_calls == 2
+    assert controller.process.returncode is None
+    assert manager._startup_controller is controller
+    assert manager.snapshot()["running"] is True
+    rendered = str(raised.value) + repr(manager.snapshot()) + repr(first_stop)
+    assert "spawn-exception-secret" not in rendered
+    assert "startup-cleanup-secret" not in rendered
+
+    controller.fail_cleanup = False
+    assert (await manager.close()) == {
+        "ok": True,
+        "state": "stopped",
+        "room_id": None,
+    }
+    assert controller.process.returncode is not None
+    assert manager._startup_controller is None
+
+
+@pytest.mark.asyncio
 async def test_unknown_valid_worker_event_is_ignored_without_stopping_child(caplog):
     caplog.set_level(logging.WARNING, logger="web_bot.asr.manager")
     events = []
@@ -428,6 +480,60 @@ async def test_cancellation_resistant_sink_cannot_deadlock_stop(monkeypatch):
 
     assert cancellation_seen.is_set()
     assert completed_within_bound
+    assert manager._session_id is None
+
+
+@pytest.mark.asyncio
+async def test_timed_out_resistant_sink_has_one_task_cap_and_drops_backlog(monkeypatch):
+    monkeypatch.setattr(manager_module, "EVENT_SINK_TIMEOUT_SECONDS", 0.002)
+    sink_started = asyncio.Event()
+    release_sink = asyncio.Event()
+    started_count = 0
+
+    async def resistant_sink(event):
+        nonlocal started_count
+        started_count += 1
+        sink_started.set()
+        try:
+            await release_sink.wait()
+        except asyncio.CancelledError:
+            await release_sink.wait()
+
+    manager = AsrManager(resistant_sink, worker_argv=worker_argv())
+    await manager.start(123456)
+    await wait_for_state(manager, "running")
+    await wait_for(sink_started.is_set)
+    session_id = manager._session_id
+
+    for item_id in range(200):
+        await manager._handle_worker_message(
+            session_id,
+            make_message(
+                "transcript",
+                {
+                    "id": item_id + 1000,
+                    "room_id": 123456,
+                    "start_ms": item_id * 1000,
+                    "end_ms": item_id * 1000 + 1000,
+                    "text": f"burst-{item_id}",
+                    "created_at": "2026-08-03T00:00:00Z",
+                },
+            ),
+        )
+    await asyncio.sleep(0.15)
+
+    outstanding_count = len(manager._detached_sink_tasks)
+    stopping = asyncio.create_task(manager.stop())
+    done, _ = await asyncio.wait({stopping}, timeout=0.3)
+    stopped_within_bound = stopping in done
+    release_sink.set()
+    if not stopping.done():
+        await asyncio.wait_for(stopping, timeout=2)
+    await wait_for(lambda: not manager._detached_sink_tasks)
+
+    assert outstanding_count <= 1
+    assert started_count == 1
+    assert stopped_within_bound
     assert manager._session_id is None
 
 
