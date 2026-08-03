@@ -287,6 +287,42 @@ def test_asr_websocket_delivers_event_published_during_initial_snapshot_once(
     assert app_module.app.state.asr_ws_clients == []
 
 
+def test_asr_websocket_cancellation_during_initial_snapshot_unregisters_client(
+    fake_asr_manager,
+):
+    fake_asr_manager.state = "running"
+    fake_asr_manager.room_id = 123456
+
+    class BlockingWebSocket:
+        def __init__(self):
+            self.send_started = asyncio.Event()
+            self.release_send = asyncio.Event()
+
+        async def accept(self):
+            return None
+
+        async def send_json(self, _event):
+            self.send_started.set()
+            await self.release_send.wait()
+
+        async def receive_text(self):
+            raise AssertionError("receive loop must not start before initial delivery")
+
+    async def scenario():
+        websocket = BlockingWebSocket()
+        route_task = asyncio.create_task(app_module.ws_asr(websocket))
+        await asyncio.wait_for(websocket.send_started.wait(), timeout=0.2)
+        assert len(app_module.app.state.asr_ws_clients) == 1
+
+        route_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await route_task
+
+        assert app_module.app.state.asr_ws_clients == []
+
+    asyncio.run(scenario())
+
+
 def test_asr_event_buffer_keeps_only_active_session_transcripts(
     client, fake_asr_manager
 ):
