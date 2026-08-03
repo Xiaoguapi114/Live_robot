@@ -115,14 +115,28 @@ async def test_terminate_does_not_affect_an_unrelated_process():
 
 
 class FakeProcess:
-    def __init__(self, pid: int = 4321) -> None:
+    def __init__(self, pid: int = 4321, finish_when_killed: bool = True) -> None:
         self.pid = pid
         self.returncode = None
         self._exited = asyncio.Event()
+        self.finish_when_killed = finish_when_killed
+        self.killed = False
+        self.terminated = False
+        self.wait_count = 0
+        self.stdin = None
 
     async def wait(self):
+        self.wait_count += 1
         await self._exited.wait()
         return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        if self.finish_when_killed:
+            self.finish()
+
+    def terminate(self) -> None:
+        self.terminated = True
 
     def finish(self) -> None:
         self.returncode = 1
@@ -133,6 +147,28 @@ class FakeProcess:
 async def test_posix_spawn_starts_a_new_session(monkeypatch):
     spawned = []
     process = FakeProcess()
+    pipe_events = []
+
+    class FakeStdout:
+        async def readline(self):
+            return json.dumps(
+                {
+                    "launcher_pid": process.pid,
+                    "anchor_pid": 9876,
+                    "group_id": 9876,
+                    "session_id": process.pid,
+                }
+            ).encode() + b"\n"
+
+    class FakeStdin:
+        def write(self, data):
+            pipe_events.append(("write", data))
+
+        async def drain(self):
+            pipe_events.append(("drain", None))
+
+    process.stdout = FakeStdout()
+    process.stdin = FakeStdin()
 
     async def fake_spawn(*argv, **kwargs):
         spawned.append((argv, kwargs))
@@ -141,25 +177,34 @@ async def test_posix_spawn_starts_a_new_session(monkeypatch):
     monkeypatch.setattr(process_control, "IS_WINDOWS", False)
     monkeypatch.setattr(process_control.asyncio, "create_subprocess_exec", fake_spawn)
     monkeypatch.setattr(process_control.os, "getpgid", lambda pid: 9876, raising=False)
+    monkeypatch.setattr(
+        process_control.os,
+        "getsid",
+        lambda pid: process.pid,
+        raising=False,
+    )
 
     controller = ProcessTreeController()
     result = await controller.spawn("worker", "--flag", cwd="working-dir", env={"A": "B"})
 
     assert result is process
     assert controller._process_group_id == 9876
-    assert spawned == [
-        (
-            ("worker", "--flag"),
-            {
-                "cwd": "working-dir",
-                "env": {"A": "B"},
-                "stdin": asyncio.subprocess.PIPE,
-                "stdout": asyncio.subprocess.PIPE,
-                "stderr": asyncio.subprocess.PIPE,
-                "start_new_session": True,
-            },
-        )
-    ]
+    assert controller._posix_anchor_pid == 9876
+    assert spawned[0][0][:3] == (
+        sys.executable,
+        "-c",
+        process_control._POSIX_LAUNCHER_CODE,
+    )
+    assert json.loads(spawned[0][0][3]) == ["worker", "--flag"]
+    assert spawned[0][1] == {
+        "cwd": "working-dir",
+        "env": {"A": "B"},
+        "stdin": asyncio.subprocess.PIPE,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+        "start_new_session": True,
+    }
+    assert pipe_events == [("write", b"\0"), ("drain", None)]
 
 
 @pytest.mark.asyncio
@@ -176,8 +221,13 @@ async def test_posix_terminate_escalates_from_term_to_kill(monkeypatch):
             process.finish()
 
     monkeypatch.setattr(process_control, "IS_WINDOWS", False)
+    monkeypatch.setattr(process_control.os, "getpgid", lambda pid: process.pid, raising=False)
     monkeypatch.setattr(controller, "_signal_process_group", record_signal)
-    monkeypatch.setattr(controller, "_process_group_exists", lambda group_id: True)
+    monkeypatch.setattr(
+        controller,
+        "_process_group_exists",
+        lambda group_id: process.returncode is None,
+    )
 
     await controller.terminate(grace_seconds=0)
 
@@ -187,11 +237,260 @@ async def test_posix_terminate_escalates_from_term_to_kill(monkeypatch):
     ]
 
 
+@pytest.mark.asyncio
+async def test_posix_cancellation_forces_and_reaps_owned_group(monkeypatch):
+    process = FakeProcess()
+    controller = ProcessTreeController()
+    controller._process = process
+    controller._process_group_id = process.pid
+    term_sent = asyncio.Event()
+    signals = []
+
+    def record_signal(group_id, requested_signal):
+        signals.append((group_id, requested_signal))
+        if requested_signal == process_control.SIGTERM:
+            term_sent.set()
+        elif requested_signal == process_control.SIGKILL:
+            asyncio.get_running_loop().call_soon(process.finish)
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", False)
+    monkeypatch.setattr(process_control, "REAP_ALLOWANCE_SECONDS", 0.01)
+    monkeypatch.setattr(process_control.os, "getpgid", lambda pid: process.pid, raising=False)
+    monkeypatch.setattr(controller, "_signal_process_group", record_signal)
+    monkeypatch.setattr(
+        controller,
+        "_process_group_exists",
+        lambda group_id: process.returncode is None,
+    )
+
+    cleanup = asyncio.create_task(controller.terminate(grace_seconds=30))
+    await asyncio.wait_for(term_sent.wait(), timeout=0.2)
+    cleanup.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(cleanup, timeout=0.2)
+
+    assert signals == [
+        (process.pid, process_control.SIGTERM),
+        (process.pid, process_control.SIGKILL),
+    ]
+    assert process.wait_count >= 1
+    assert controller._process is None
+    await controller.terminate(grace_seconds=0)
+
+
+@pytest.mark.asyncio
+async def test_posix_post_kill_reap_is_bounded_and_retains_unreaped_state(monkeypatch):
+    process = FakeProcess(finish_when_killed=False)
+    controller = ProcessTreeController()
+    controller._process = process
+    controller._process_group_id = process.pid
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", False)
+    monkeypatch.setattr(process_control, "REAP_ALLOWANCE_SECONDS", 0.01)
+    monkeypatch.setattr(process_control.os, "getpgid", lambda pid: process.pid, raising=False)
+    monkeypatch.setattr(controller, "_signal_process_group", lambda group_id, sig: None)
+    monkeypatch.setattr(controller, "_process_group_exists", lambda group_id: True)
+
+    with pytest.raises(process_control.ProcessCleanupError):
+        await asyncio.wait_for(controller.terminate(grace_seconds=0), timeout=0.2)
+
+    assert controller._process is process
+    assert controller._process_group_id == process.pid
+
+
+@pytest.mark.asyncio
+async def test_posix_group_acquisition_failure_kills_and_reaps_spawned_process(monkeypatch):
+    process = FakeProcess()
+    pipe_events = []
+
+    class FakeStdout:
+        async def readline(self):
+            return json.dumps(
+                {
+                    "launcher_pid": process.pid,
+                    "anchor_pid": 9876,
+                    "group_id": 9876,
+                    "session_id": process.pid,
+                }
+            ).encode() + b"\n"
+
+    class FakeStdin:
+        def write(self, data):
+            pipe_events.append(data)
+
+        async def drain(self):
+            pass
+
+    process.stdout = FakeStdout()
+    process.stdin = FakeStdin()
+
+    async def fake_spawn(*argv, **kwargs):
+        return process
+
+    def fail_getpgid(pid):
+        raise ProcessLookupError(pid)
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", False)
+    monkeypatch.setattr(process_control, "REAP_ALLOWANCE_SECONDS", 0.01)
+    monkeypatch.setattr(process_control.asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(process_control.os, "getpgid", fail_getpgid, raising=False)
+
+    controller = ProcessTreeController()
+    with pytest.raises(ProcessLookupError):
+        await controller.spawn("worker")
+
+    assert process.terminated
+    assert process.killed
+    assert process.returncode is not None
+    assert pipe_events == []
+    assert controller._process is None
+    assert controller._process_group_id is None
+
+
+@pytest.mark.asyncio
+async def test_posix_acquisition_cleanup_does_not_mask_original_ownership_error(
+    monkeypatch,
+):
+    class VanishedLauncher(FakeProcess):
+        def terminate(self):
+            asyncio.get_running_loop().call_soon(self.finish)
+            raise ProcessLookupError(self.pid)
+
+    process = VanishedLauncher()
+
+    class FakeStdout:
+        async def readline(self):
+            return json.dumps(
+                {
+                    "launcher_pid": process.pid,
+                    "anchor_pid": 9876,
+                    "group_id": 9876,
+                    "session_id": process.pid,
+                }
+            ).encode() + b"\n"
+
+    class FakeStdin:
+        def write(self, data):
+            raise AssertionError("target acknowledgement must not be sent")
+
+        async def drain(self):
+            pass
+
+    process.stdout = FakeStdout()
+    process.stdin = FakeStdin()
+
+    async def fake_spawn(*argv, **kwargs):
+        return process
+
+    def fail_ownership_lookup(pid):
+        raise RuntimeError("ownership lookup failed")
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", False)
+    monkeypatch.setattr(process_control, "REAP_ALLOWANCE_SECONDS", 0.01)
+    monkeypatch.setattr(process_control.asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(process_control.os, "getpgid", fail_ownership_lookup, raising=False)
+
+    controller = ProcessTreeController()
+    with pytest.raises(RuntimeError, match="ownership lookup failed"):
+        await controller.spawn("worker")
+
+    assert process.returncode is not None
+
+
+@pytest.mark.asyncio
+async def test_posix_stale_group_id_is_never_signalled(monkeypatch):
+    process = FakeProcess()
+    controller = ProcessTreeController()
+    controller._process = process
+    controller._process_group_id = process.pid
+    signals = []
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", False)
+    monkeypatch.setattr(process_control.os, "getpgid", lambda pid: process.pid + 1, raising=False)
+    monkeypatch.setattr(
+        controller,
+        "_signal_process_group",
+        lambda group_id, requested_signal: signals.append((group_id, requested_signal)),
+    )
+
+    with pytest.raises(process_control.ProcessOwnershipError):
+        await controller.terminate(grace_seconds=0)
+
+    assert signals == []
+    assert controller._process_group_id is None
+
+
+@pytest.mark.asyncio
+async def test_posix_exited_worker_keeps_anchor_owned_until_group_kill(monkeypatch):
+    launcher = FakeProcess(pid=4321)
+    anchor_pid = 9876
+    controller = ProcessTreeController()
+    controller._process = launcher
+    controller._process_group_id = anchor_pid
+    controller._posix_anchor_pid = anchor_pid
+    signals = []
+
+    def get_anchor_group(pid):
+        assert pid == anchor_pid
+        return anchor_pid
+
+    def record_signal(group_id, requested_signal):
+        signals.append((group_id, requested_signal))
+        if requested_signal == process_control.SIGKILL:
+            launcher.finish()
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", False)
+    monkeypatch.setattr(process_control.os, "getpgid", get_anchor_group, raising=False)
+    monkeypatch.setattr(controller, "_signal_process_group", record_signal)
+    monkeypatch.setattr(
+        controller,
+        "_process_group_exists",
+        lambda group_id: launcher.returncode is None,
+    )
+
+    await controller.terminate(grace_seconds=0)
+
+    assert signals == [
+        (anchor_pid, process_control.SIGTERM),
+        (anchor_pid, process_control.SIGKILL),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_posix_vanished_leader_is_reaped_before_state_is_cleared(monkeypatch):
+    process = FakeProcess()
+    controller = ProcessTreeController()
+    controller._process = process
+    controller._process_group_id = process.pid
+
+    def vanished(pid):
+        asyncio.get_running_loop().call_soon(process.finish)
+        raise ProcessLookupError(pid)
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", False)
+    monkeypatch.setattr(process_control.os, "getpgid", vanished, raising=False)
+
+    await controller.terminate(grace_seconds=0.05)
+
+    assert process.wait_count == 1
+    assert controller._process is None
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows process flags are platform-specific")
 @pytest.mark.asyncio
 async def test_windows_spawn_creates_and_assigns_job_before_returning(monkeypatch):
     events = []
     process = FakeProcess()
+
+    class FakeStdin:
+        def write(self, data):
+            events.append(("write-start", data))
+
+        async def drain(self):
+            events.append("drain-start")
+
+    process.stdin = FakeStdin()
 
     class FakeJob:
         def __init__(self):
@@ -215,22 +514,89 @@ async def test_windows_spawn_creates_and_assigns_job_before_returning(monkeypatc
     result = await controller.spawn("worker")
 
     assert result is process
-    assert events == [
-        "create-job",
-        (
-            "spawn",
-            ("worker",),
-            {
-                "cwd": None,
-                "env": None,
-                "stdin": asyncio.subprocess.PIPE,
-                "stdout": asyncio.subprocess.PIPE,
-                "stderr": asyncio.subprocess.PIPE,
-                "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP,
-            },
-        ),
-        ("assign", process.pid),
+    assert events[0] == "create-job"
+    assert events[1][0] == "spawn"
+    assert events[1][1][0] == sys.executable
+    assert events[1][1][1] == "-c"
+    assert events[1][2] == {
+        "cwd": None,
+        "env": None,
+        "stdin": asyncio.subprocess.PIPE,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+        "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP,
+    }
+    assert events[2] == ("assign", process.pid)
+    assert events[3][0] == "write-start"
+    handshake = events[3][1]
+    payload_size = int.from_bytes(handshake[:4], "big")
+    assert json.loads(handshake[4 : 4 + payload_size]) == {"argv": ["worker"]}
+    assert events[4] == "drain-start"
+
+
+@pytest.mark.asyncio
+async def test_windows_launcher_exact_handshake_preserves_following_stdin():
+    target_argv = [
+        sys.executable,
+        "-c",
+        "import sys; print(sys.stdin.buffer.readline().decode().strip(), flush=True)",
     ]
+    payload = json.dumps({"argv": target_argv}).encode("utf-8")
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        process_control._WINDOWS_LAUNCHER_CODE,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        process.stdin.write(len(payload).to_bytes(4, "big") + payload + b"hello\n")
+        await process.stdin.drain()
+
+        line = await asyncio.wait_for(process.stdout.readline(), timeout=1)
+
+        assert line.strip() == b"hello"
+        assert await asyncio.wait_for(process.wait(), timeout=1) == 0
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await asyncio.wait_for(process.wait(), timeout=1)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process containment is platform-specific")
+@pytest.mark.asyncio
+async def test_windows_assignment_failure_never_starts_target_and_reaps_launcher(monkeypatch):
+    launched = []
+    real_spawn = asyncio.create_subprocess_exec
+
+    async def recording_spawn(*argv, **kwargs):
+        process = await real_spawn(*argv, **kwargs)
+        launched.append(process)
+        return process
+
+    class FailingJob:
+        def assign(self, pid):
+            time.sleep(0.2)
+            raise OSError("assignment failed")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(process_control, "_WindowsJob", FailingJob)
+    monkeypatch.setattr(process_control.asyncio, "create_subprocess_exec", recording_spawn)
+
+    controller = ProcessTreeController()
+    with pytest.raises(OSError, match="assignment failed"):
+        await asyncio.wait_for(
+            controller.spawn(sys.executable, str(HELPER)),
+            timeout=1,
+        )
+
+    launcher = launched[0]
+    assert wait_until_gone(launcher.pid, timeout=1)
+    assert await asyncio.wait_for(launcher.stdout.readline(), timeout=0.2) == b""
 
 
 @pytest.mark.asyncio
@@ -274,6 +640,7 @@ async def test_windows_terminate_forces_cleanup_if_taskkill_hangs(monkeypatch):
     controller._process = target
     controller._job = job
     monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(process_control, "REAP_ALLOWANCE_SECONDS", 0.01)
     monkeypatch.setattr(process_control.asyncio, "create_subprocess_exec", fake_spawn)
 
     await asyncio.wait_for(controller.terminate(grace_seconds=0.01), timeout=0.2)
@@ -290,3 +657,146 @@ async def test_windows_terminate_forces_cleanup_if_taskkill_hangs(monkeypatch):
             },
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_windows_cancellation_closes_job_and_reaps_taskkill(monkeypatch):
+    target = FakeProcess()
+    taskkill_started = asyncio.Event()
+
+    class CancellableTaskkill(FakeProcess):
+        async def wait(self):
+            taskkill_started.set()
+            return await super().wait()
+
+        def kill(self):
+            self.killed = True
+            asyncio.get_running_loop().call_soon(self.finish)
+
+    taskkill = CancellableTaskkill(pid=9876)
+
+    async def fake_spawn(*argv, **kwargs):
+        return taskkill
+
+    class FakeJob:
+        def close(self):
+            target.finish()
+
+    controller = ProcessTreeController()
+    controller._process = target
+    controller._job = FakeJob()
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(process_control.asyncio, "create_subprocess_exec", fake_spawn)
+
+    cleanup = asyncio.create_task(controller.terminate(grace_seconds=30))
+    await asyncio.wait_for(taskkill_started.wait(), timeout=0.2)
+    cleanup.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(cleanup, timeout=0.2)
+
+    assert taskkill.killed
+    assert taskkill.wait_count >= 2
+    assert controller._process is None
+    await controller.terminate(grace_seconds=0)
+
+
+@pytest.mark.asyncio
+async def test_windows_post_kill_waits_are_bounded_and_unreaped_state_is_retained(
+    monkeypatch,
+):
+    target = FakeProcess(finish_when_killed=False)
+    taskkill = FakeProcess(pid=9876, finish_when_killed=False)
+
+    async def fake_spawn(*argv, **kwargs):
+        return taskkill
+
+    class FakeJob:
+        def close(self):
+            pass
+
+    controller = ProcessTreeController()
+    controller._process = target
+    controller._job = FakeJob()
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(process_control, "REAP_ALLOWANCE_SECONDS", 0.01)
+    monkeypatch.setattr(process_control.asyncio, "create_subprocess_exec", fake_spawn)
+
+    with pytest.raises(process_control.ProcessCleanupError):
+        await asyncio.wait_for(controller.terminate(grace_seconds=0.01), timeout=0.2)
+
+    assert taskkill.killed
+    assert controller._process is target
+
+
+@pytest.mark.asyncio
+async def test_windows_taskkill_creation_timeout_forces_job_cleanup(monkeypatch):
+    target = FakeProcess()
+
+    async def hanging_spawn(*argv, **kwargs):
+        await asyncio.Event().wait()
+
+    class FakeJob:
+        def close(self):
+            target.finish()
+
+    controller = ProcessTreeController()
+    controller._process = target
+    controller._job = FakeJob()
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(process_control, "REAP_ALLOWANCE_SECONDS", 0.01)
+    monkeypatch.setattr(process_control.asyncio, "create_subprocess_exec", hanging_spawn)
+
+    await asyncio.wait_for(controller.terminate(grace_seconds=0.01), timeout=0.2)
+
+    assert target.returncode is not None
+    assert controller._process is None
+
+
+@pytest.mark.asyncio
+async def test_windows_assignment_failure_cleanup_has_a_bounded_reap(monkeypatch):
+    launcher = FakeProcess(finish_when_killed=False)
+
+    async def fake_spawn(*argv, **kwargs):
+        return launcher
+
+    class FailingJob:
+        def assign(self, pid):
+            raise OSError("assignment failed")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(process_control, "REAP_ALLOWANCE_SECONDS", 0.01)
+    monkeypatch.setattr(process_control, "_WindowsJob", FailingJob)
+    monkeypatch.setattr(process_control.asyncio, "create_subprocess_exec", fake_spawn)
+
+    controller = ProcessTreeController()
+    with pytest.raises(process_control.ProcessCleanupError, match="launcher did not reap"):
+        await asyncio.wait_for(controller.spawn("worker"), timeout=0.2)
+
+    assert launcher.killed
+    assert controller._process is launcher
+
+
+@pytest.mark.asyncio
+async def test_windows_job_close_failure_is_surfaced_and_handle_is_retained(monkeypatch):
+    target = FakeProcess(finish_when_killed=False)
+
+    class FailingJob:
+        def close(self):
+            raise OSError("close failed")
+
+    job = FailingJob()
+    controller = ProcessTreeController()
+    controller._process = target
+    controller._job = job
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(process_control, "REAP_ALLOWANCE_SECONDS", 0.01)
+
+    with pytest.raises(process_control.ProcessCleanupError, match="Job handle close failed"):
+        await asyncio.wait_for(controller.terminate(grace_seconds=0), timeout=0.2)
+
+    assert controller._job is job
+    assert controller._process is target
