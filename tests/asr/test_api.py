@@ -241,6 +241,52 @@ def test_asr_websocket_sends_current_status_before_last_100_transcripts(
     assert app_module.app.state.asr_ws_clients == []
 
 
+def test_asr_websocket_delivers_event_published_during_initial_snapshot_once(
+    fake_asr_manager,
+):
+    fake_asr_manager.state = "running"
+    fake_asr_manager.room_id = 123456
+    asyncio.run(fake_asr_manager.publish_transcript(1))
+    asyncio.run(fake_asr_manager.publish_transcript(2))
+
+    class InjectingWebSocket:
+        def __init__(self):
+            self.messages = []
+            self.injected = False
+            self.live_delivery = asyncio.Event()
+
+        async def accept(self):
+            return None
+
+        async def send_json(self, event):
+            self.messages.append(event)
+            if event.get("type") == "transcript" and event["data"].get("id") == 99:
+                self.live_delivery.set()
+            if not self.injected:
+                self.injected = True
+                await fake_asr_manager.publish_transcript(99)
+
+        async def receive_text(self):
+            await asyncio.wait_for(self.live_delivery.wait(), timeout=0.2)
+            raise RuntimeError("fixture disconnect")
+
+    async def scenario():
+        websocket = InjectingWebSocket()
+        await app_module.ws_asr(websocket)
+        return websocket.messages
+
+    messages = asyncio.run(scenario())
+
+    assert [message["type"] for message in messages] == [
+        "asr_status",
+        "transcript",
+        "transcript",
+        "transcript",
+    ]
+    assert [message["data"]["id"] for message in messages[1:]] == [1, 2, 99]
+    assert app_module.app.state.asr_ws_clients == []
+
+
 def test_asr_event_buffer_keeps_only_active_session_transcripts(
     client, fake_asr_manager
 ):

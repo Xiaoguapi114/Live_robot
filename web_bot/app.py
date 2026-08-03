@@ -652,20 +652,21 @@ async def asr_status():
 @app.websocket("/ws/asr")
 async def ws_asr(ws: WebSocket):
     await ws.accept()
+    client = _AsrWsClient(ws)
     initial_events = [
         {"type": "asr_status", "data": _asr_status_snapshot()},
         *list(app.state.asr_recent_events)[-ASR_REPLAY_EVENT_LIMIT:],
     ]
+    app.state.asr_ws_clients.append(client)
     try:
         for event in initial_events:
             await asyncio.wait_for(
                 ws.send_json(event), timeout=ASR_WS_SEND_TIMEOUT_SECONDS
             )
     except Exception:
+        _remove_asr_client(client)
         return
 
-    client = _AsrWsClient(ws)
-    app.state.asr_ws_clients.append(client)
     client.sender_task = asyncio.create_task(
         _send_asr_events(client), name="asr-websocket-sender"
     )
