@@ -5,20 +5,192 @@ Web 版 Bilibili 直播间 AI 聊天机器人 — FastAPI 应用
 
 import asyncio
 import base64
+from collections import deque
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 import json
 import os
 import random
+import re
 import time
 from typing import Optional
 
 import requests
 from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from . import bot as bot_engine
+from .asr.manager import AsrManager
+from .asr.protocol import redact_sensitive
 
-app = FastAPI(title="Bilibili Live Bot")
+
+ASR_WS_QUEUE_MAXSIZE = 64
+ASR_WS_SEND_TIMEOUT_SECONDS = 0.5
+ASR_RECENT_EVENT_LIMIT = 200
+ASR_REPLAY_EVENT_LIMIT = 100
+_BILIBILI_ROOM_URL = re.compile(
+    r"^https?://(?:www\.)?live\.bilibili\.com/(?:blanc/)?(\d+)(?:[/?#].*)?$",
+    flags=re.IGNORECASE,
+)
+
+
+@dataclass(eq=False)
+class _AsrWsClient:
+    websocket: object
+    queue: asyncio.Queue = field(
+        default_factory=lambda: asyncio.Queue(maxsize=ASR_WS_QUEUE_MAXSIZE)
+    )
+    sender_task: Optional[asyncio.Task] = None
+
+
+def _remove_asr_client(client: _AsrWsClient) -> None:
+    if client in app.state.asr_ws_clients:
+        app.state.asr_ws_clients.remove(client)
+
+
+def _enqueue_asr_event(client: _AsrWsClient, event: dict) -> None:
+    try:
+        client.queue.put_nowait(event)
+    except asyncio.QueueFull:
+        try:
+            client.queue.get_nowait()
+            client.queue.task_done()
+        except asyncio.QueueEmpty:
+            pass
+        client.queue.put_nowait(event)
+
+
+def _safe_text(value: object, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    redacted = redact_sensitive(value[:limit])
+    return re.sub(r"(?i)\bhttps?://[^\s]+", "[REDACTED_URL]", redacted)
+
+
+def _safe_last_error(value: object) -> Optional[dict]:
+    if not isinstance(value, dict):
+        return None
+    code = _safe_text(value.get("code"), 100) or "worker_error"
+    message = _safe_text(value.get("message"), 500) or "语音识别发生错误"
+    return {
+        "code": code,
+        "message": message,
+        "retryable": bool(value.get("retryable", False)),
+    }
+
+
+def _asr_status_snapshot() -> dict:
+    snapshot = app.state.asr_manager.snapshot()
+    room_id = snapshot.get("room_id")
+    real_room_id = snapshot.get("real_room_id")
+    return {
+        "ok": True,
+        "running": snapshot.get("running") is True,
+        "state": _safe_text(snapshot.get("state"), 100) or "stopped",
+        "room_id": room_id if type(room_id) is int and room_id > 0 else None,
+        "real_room_id": (
+            real_room_id
+            if type(real_room_id) is int and real_room_id > 0
+            else None
+        ),
+        "model": _safe_text(snapshot.get("model"), 100) or "turbo",
+        "last_error": _safe_last_error(snapshot.get("last_error")),
+    }
+
+
+def _public_asr_event(event: object) -> Optional[dict]:
+    if not isinstance(event, dict) or not isinstance(event.get("data"), dict):
+        return None
+    event_type = event.get("type")
+    data = event["data"]
+    if event_type in {"status", "asr_status"}:
+        return {"type": "asr_status", "data": _asr_status_snapshot()}
+    if event_type == "asr_system":
+        return {
+            "type": "asr_system",
+            "data": {
+                "code": _safe_text(data.get("code"), 100) or "asr_notice",
+                "message": _safe_text(data.get("message"), 500),
+                "retryable": bool(data.get("retryable", False)),
+            },
+        }
+    if event_type != "transcript":
+        return None
+
+    identifier = data.get("id")
+    room_id = data.get("room_id")
+    start_ms = data.get("start_ms")
+    end_ms = data.get("end_ms")
+    if not (
+        (isinstance(identifier, str) or type(identifier) is int)
+        and type(room_id) is int
+        and room_id > 0
+        and type(start_ms) is int
+        and start_ms >= 0
+        and type(end_ms) is int
+        and end_ms >= start_ms
+        and isinstance(data.get("text"), str)
+        and isinstance(data.get("created_at"), str)
+    ):
+        return None
+    return {
+        "type": "transcript",
+        "data": {
+            "id": _safe_text(identifier, 200) if isinstance(identifier, str) else identifier,
+            "room_id": room_id,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "text": _safe_text(data["text"], 8192),
+            "created_at": _safe_text(data["created_at"], 200),
+        },
+    }
+
+
+async def _handle_asr_event(event: dict) -> None:
+    public_event = _public_asr_event(event)
+    if public_event is None:
+        return
+
+    if public_event["type"] == "transcript":
+        snapshot = _asr_status_snapshot()
+        transcript_room_id = public_event["data"]["room_id"]
+        if snapshot["running"] and transcript_room_id == snapshot["room_id"]:
+            app.state.asr_recent_events.append(public_event)
+
+    for client in list(app.state.asr_ws_clients):
+        _enqueue_asr_event(client, public_event)
+
+
+async def _send_asr_events(client: _AsrWsClient) -> None:
+    try:
+        while True:
+            event = await client.queue.get()
+            try:
+                await asyncio.wait_for(
+                    client.websocket.send_json(event),
+                    timeout=ASR_WS_SEND_TIMEOUT_SECONDS,
+                )
+            finally:
+                client.queue.task_done()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
+    finally:
+        _remove_asr_client(client)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        await _app.state.asr_manager.close()
+
+
+app = FastAPI(title="Bilibili Live Bot", lifespan=lifespan)
 
 # 静态文件 & 模板
 base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +211,9 @@ app.state.bot_real_room_id = None
 app.state.output_queue = asyncio.Queue(maxsize=500)
 app.state.ws_clients = []
 app.state.qr_sessions = {}
+app.state.asr_ws_clients = []
+app.state.asr_recent_events = deque(maxlen=ASR_RECENT_EVENT_LIMIT)
+app.state.asr_manager = AsrManager(_handle_asr_event)
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -365,6 +540,147 @@ async def save_config(req: dict):
         return {"ok": True}
     except Exception as e:
         return {"ok": False, "error": str(e)}
+
+
+# ======================== ASR 控制 ========================
+
+def _normalize_asr_room_id(value: object) -> int:
+    if isinstance(value, bool):
+        raise ValueError("invalid_room_id")
+    if type(value) is int:
+        if value > 0:
+            return value
+        raise ValueError("invalid_room_id")
+    if not isinstance(value, str):
+        raise ValueError("invalid_room_id")
+
+    text = value.strip()
+    if text.isdigit():
+        room_id = int(text)
+    else:
+        match = _BILIBILI_ROOM_URL.fullmatch(text)
+        if match is None:
+            raise ValueError("invalid_room_id")
+        room_id = int(match.group(1))
+    if room_id <= 0:
+        raise ValueError("invalid_room_id")
+    return room_id
+
+
+def _asr_error(status_code: int, code: str, message: str, **extra: object):
+    return JSONResponse(
+        status_code=status_code,
+        content={"ok": False, **extra, "error": code, "message": message},
+    )
+
+
+@app.post("/api/asr/start")
+async def start_asr(req: dict):
+    config = bot_engine.get_config_dict()
+    if not isinstance(config, dict):
+        config = {}
+    candidate = req.get("room_id") if "room_id" in req else config.get("room_id")
+    try:
+        room_id = _normalize_asr_room_id(candidate)
+    except ValueError:
+        return _asr_error(400, "invalid_room_id", "直播间号无效")
+
+    configured_cookie = config.get("cookie_raw", bot_engine.COOKIE_RAW)
+    cookie = configured_cookie if isinstance(configured_cookie, str) else ""
+    try:
+        result = await app.state.asr_manager.start(room_id, cookie)
+    except ValueError:
+        return _asr_error(400, "invalid_room_id", "直播间号无效")
+    except Exception:
+        return _asr_error(500, "worker_start_failed", "语音工作进程启动失败")
+
+    if result.get("ok") is True:
+        app.state.asr_recent_events.clear()
+        return {
+            "ok": True,
+            "state": _safe_text(result.get("state"), 100) or "starting",
+            "room_id": room_id,
+        }
+
+    error = result.get("error")
+    current_room_id = result.get("room_id")
+    safe_room_id = (
+        current_room_id
+        if type(current_room_id) is int and current_room_id > 0
+        else None
+    )
+    if error == "already_running":
+        return _asr_error(
+            409,
+            "already_running",
+            "语音识别已在运行中",
+            state=_safe_text(result.get("state"), 100) or "running",
+            room_id=safe_room_id,
+        )
+    return _asr_error(
+        500,
+        "worker_cleanup_failed",
+        "语音工作进程清理失败",
+        state="error",
+        room_id=safe_room_id,
+    )
+
+
+@app.post("/api/asr/stop")
+async def stop_asr():
+    try:
+        result = await app.state.asr_manager.stop("user_requested")
+    except Exception:
+        return _asr_error(500, "worker_stop_failed", "语音工作进程停止失败")
+    if result.get("ok") is not True:
+        return _asr_error(500, "worker_cleanup_failed", "语音工作进程清理失败")
+
+    app.state.asr_recent_events.clear()
+    room_id = result.get("room_id")
+    return {
+        "ok": True,
+        "state": "stopped",
+        "room_id": room_id if type(room_id) is int and room_id > 0 else None,
+    }
+
+
+@app.get("/api/asr/status")
+async def asr_status():
+    return _asr_status_snapshot()
+
+
+@app.websocket("/ws/asr")
+async def ws_asr(ws: WebSocket):
+    await ws.accept()
+    initial_events = [
+        {"type": "asr_status", "data": _asr_status_snapshot()},
+        *list(app.state.asr_recent_events)[-ASR_REPLAY_EVENT_LIMIT:],
+    ]
+    try:
+        for event in initial_events:
+            await asyncio.wait_for(
+                ws.send_json(event), timeout=ASR_WS_SEND_TIMEOUT_SECONDS
+            )
+    except Exception:
+        return
+
+    client = _AsrWsClient(ws)
+    app.state.asr_ws_clients.append(client)
+    client.sender_task = asyncio.create_task(
+        _send_asr_events(client), name="asr-websocket-sender"
+    )
+    try:
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        _remove_asr_client(client)
+        if client.sender_task is not None:
+            client.sender_task.cancel()
+            await asyncio.gather(client.sender_task, return_exceptions=True)
 
 
 # ======================== 机器人控制 ========================
