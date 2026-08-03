@@ -143,7 +143,7 @@ dependencies:
       - pytest>=8.3,<9
       - pytest-asyncio>=0.24,<1
       - httpx>=0.27,<0.28
-      - playwright>=1.49,<2
+      - playwright>=1.48,<1.49
       - beautifulsoup4>=4.12,<5
 ```
 
