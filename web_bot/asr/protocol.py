@@ -39,7 +39,7 @@ def decode_message(line: bytes) -> dict:
 
     try:
         message = json.loads(line.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ProtocolError("invalid_json", "protocol line is not valid UTF-8 JSON") from exc
 
     if not isinstance(message, dict):
@@ -62,9 +62,14 @@ def decode_message(line: bytes) -> dict:
 def redact_sensitive(text: str) -> str:
     """Remove credentials and URL query strings from diagnostic text."""
     clean = re.sub(
+        r"(?i)\b(https?://)[^\s/@]+@",
+        rf"\1{_REDACTED}@",
+        text,
+    )
+    clean = re.sub(
         r"(?i)\b(https?://[^\s?#]+[^\s?#]*)\?[^\s#]*",
         rf"\1?{_REDACTED}",
-        text,
+        clean,
     )
     clean = re.sub(
         r"(?i)(\bcookie\s*:\s*)(?:[^\s;=]+=[^;\s]+)(?:\s*;\s*[^\s;=]+=[^;\s]+)*",
@@ -76,7 +81,11 @@ def redact_sensitive(text: str) -> str:
         rf"\1={_REDACTED}",
         clean,
     )
-    clean = re.sub(r"(?i)\b(Bearer)\s+[^\s,;]+", rf"\1 {_REDACTED}", clean)
+    clean = re.sub(
+        r"(?i)\b(Bearer|ApiKey|Api-Key|Basic)\s+[^\s,;]+",
+        rf"\1 {_REDACTED}",
+        clean,
+    )
     return re.sub(
         r"(?i)\b(api[_-]?key|access[_-]?token|token)\s*[=:]\s*[^\s,;]+",
         rf"\1={_REDACTED}",

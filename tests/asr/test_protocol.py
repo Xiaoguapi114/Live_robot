@@ -64,6 +64,21 @@ def test_decode_rejects_line_larger_than_maximum_before_parsing():
     assert exc.value.code == "line_too_long"
 
 
+def test_decode_normalizes_deep_json_recursion_to_invalid_json():
+    line = (
+        b'{"version":1,"type":"status","data":'
+        + b'{"x":' * 1100
+        + b"{}"
+        + b"}" * 1100
+        + b"}\n"
+    )
+
+    with pytest.raises(ProtocolError) as exc:
+        decode_message(line)
+
+    assert exc.value.code == "invalid_json"
+
+
 def test_redaction_removes_cookie_and_url_query_values():
     source = "Cookie: SESSDATA=abc; bili_jct=def https://cdn/x.flv?token=xyz&expires=9"
 
@@ -82,3 +97,25 @@ def test_redaction_removes_bearer_api_key_and_known_cookie_values():
     assert "api-secret" not in clean
     assert "cookie-secret" not in clean
     assert "Authorization: Bearer [REDACTED]" in clean
+
+
+def test_redaction_removes_authorization_variants_and_url_userinfo():
+    source = (
+        "Authorization: ApiKey api-key-secret "
+        "Authorization: Basic basic-secret "
+        "https://stream-user:stream-password@cdn/x.flv?token=query-secret"
+    )
+
+    clean = redact_sensitive(source)
+
+    for secret in (
+        "api-key-secret",
+        "basic-secret",
+        "stream-user",
+        "stream-password",
+        "query-secret",
+    ):
+        assert secret not in clean
+    assert "Authorization: ApiKey [REDACTED]" in clean
+    assert "Authorization: Basic [REDACTED]" in clean
+    assert "https://[REDACTED]@cdn/x.flv?[REDACTED]" in clean
