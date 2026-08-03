@@ -1,2 +1,7 @@
-.worktrees/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+test-results/
+playwright-report/
 .superpowers/
+.worktrees/
