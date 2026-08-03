@@ -1,0 +1,489 @@
+"""Asynchronous ownership of one isolated ASR worker session."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import logging
+import sys
+from typing import Awaitable, Callable, Sequence
+from uuid import uuid4
+
+from .process_control import ProcessTreeController
+from .protocol import (
+    MAX_LINE_BYTES,
+    ProtocolError,
+    decode_message,
+    encode_message,
+    make_message,
+    redact_sensitive,
+)
+
+
+LOGGER = logging.getLogger(__name__)
+
+STOP_TIMEOUT_SECONDS = 8.0
+EVENT_SINK_TIMEOUT_SECONDS = 0.5
+TASK_DRAIN_TIMEOUT_SECONDS = 1.0
+EVENT_QUEUE_MAXSIZE = 64
+STDERR_CHUNK_BYTES = 4096
+
+_WORKER_STATES = {"loading_model", "connecting", "running", "reconnecting"}
+
+
+@dataclass
+class _Session:
+    session_id: str
+    controller: ProcessTreeController
+    process: asyncio.subprocess.Process
+    events: asyncio.Queue[dict | None] = field(
+        default_factory=lambda: asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
+    )
+    cleanup_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    stop_requested: bool = False
+    stdout_task: asyncio.Task | None = None
+    stderr_task: asyncio.Task | None = None
+    waiter_task: asyncio.Task | None = None
+    dispatcher_task: asyncio.Task | None = None
+
+
+class AsrManager:
+    """Launch, observe, and fully stop one ASR worker process tree."""
+
+    def __init__(
+        self,
+        event_sink: Callable[[dict], Awaitable[None]],
+        worker_argv: Sequence[str] | None = None,
+    ) -> None:
+        if not callable(event_sink):
+            raise TypeError("event_sink must be callable")
+        self._event_sink = event_sink
+        self._worker_argv = tuple(
+            worker_argv
+            if worker_argv is not None
+            else (sys.executable, "-m", "web_bot.asr.worker")
+        )
+        self._lifecycle_lock = asyncio.Lock()
+        self._session: _Session | None = None
+
+        self._state = "stopped"
+        self._room_id: int | None = None
+        self._real_room_id: int | None = None
+        self._model = "turbo"
+        self._last_error: dict | None = None
+
+    @property
+    def _session_id(self) -> str | None:
+        session = self._session
+        return session.session_id if session is not None else None
+
+    @property
+    def _process(self) -> asyncio.subprocess.Process | None:
+        session = self._session
+        return session.process if session is not None else None
+
+    def snapshot(self) -> dict:
+        session = self._session
+        return {
+            "ok": True,
+            "running": bool(session is not None and session.process.returncode is None),
+            "state": self._state,
+            "room_id": self._room_id,
+            "real_room_id": self._real_room_id,
+            "model": self._model,
+            "last_error": self._last_error,
+        }
+
+    async def start(self, room_id: int, cookie: str = "") -> dict:
+        if isinstance(room_id, bool) or not isinstance(room_id, int) or room_id <= 0:
+            raise ValueError("room_id must be a positive integer")
+
+        async with self._lifecycle_lock:
+            active = self._session
+            if active is not None and active.process.returncode is None:
+                return {
+                    "ok": False,
+                    "state": self._state,
+                    "room_id": self._room_id,
+                    "error": "already_running",
+                }
+            if active is not None:
+                await self._discard_finished_session(active)
+
+            controller = ProcessTreeController()
+            try:
+                process = await controller.spawn(*self._worker_argv)
+            except BaseException:
+                await self._safe_terminate(controller, grace_seconds=0.0)
+                self._state = "stopped"
+                self._last_error = self._safe_error(
+                    "worker_start_failed", "语音工作进程启动失败"
+                )
+                raise
+
+            if process.stdin is None or process.stdout is None or process.stderr is None:
+                await self._safe_terminate(controller, grace_seconds=0.0)
+                self._state = "stopped"
+                self._last_error = self._safe_error(
+                    "worker_start_failed", "语音工作进程管道不可用"
+                )
+                raise RuntimeError("ASR worker pipes are unavailable")
+
+            session = _Session(uuid4().hex, controller, process)
+            self._session = session
+            self._state = "starting"
+            self._room_id = room_id
+            self._real_room_id = None
+            self._last_error = None
+
+            session.dispatcher_task = asyncio.create_task(
+                self._dispatch_events(session), name="asr-event-dispatcher"
+            )
+            session.stdout_task = asyncio.create_task(
+                self._read_stdout(session), name="asr-stdout-reader"
+            )
+            session.stderr_task = asyncio.create_task(
+                self._read_stderr(session), name="asr-stderr-reader"
+            )
+            session.waiter_task = asyncio.create_task(
+                self._wait_for_worker(session), name="asr-worker-waiter"
+            )
+
+            try:
+                process.stdin.write(
+                    encode_message(
+                        make_message("start", {"room_id": room_id, "cookie": cookie})
+                    )
+                )
+                await process.stdin.drain()
+            except BaseException:
+                self._set_error(
+                    session,
+                    self._safe_error("worker_start_failed", "语音工作进程启动失败"),
+                )
+                session.stop_requested = True
+                await self._terminate_controller(session, grace_seconds=0.0)
+                await self._finish_session(session)
+                raise
+
+            return {"ok": True, "state": "starting", "room_id": room_id}
+
+    async def stop(self, reason: str = "user_requested") -> dict:
+        async with self._lifecycle_lock:
+            session = self._session
+            if session is None:
+                self._state = "stopped"
+                return {"ok": True, "state": "stopped", "room_id": self._room_id}
+
+            session.stop_requested = True
+            if self._is_active(session) and self._state != "stopped":
+                self._state = "stopping"
+                self._queue_event(session, self._status_event("stopping"))
+
+            try:
+                process = session.process
+                if process.returncode is None and process.stdin is not None:
+                    try:
+                        process.stdin.write(
+                            encode_message(make_message("stop", {"reason": str(reason)}))
+                        )
+                        await process.stdin.drain()
+                    except (BrokenPipeError, ConnectionError, OSError, RuntimeError):
+                        pass
+                    finally:
+                        process.stdin.close()
+
+                if process.returncode is None:
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(session.waiter_task),
+                            timeout=STOP_TIMEOUT_SECONDS,
+                        )
+                    except asyncio.TimeoutError:
+                        await self._terminate_controller(session, grace_seconds=0.0)
+                await self._terminate_controller(session, grace_seconds=0.0)
+                await self._finish_session(session)
+            except asyncio.CancelledError as cancellation:
+                cleanup = asyncio.create_task(
+                    self._cancelled_stop_cleanup(session),
+                    name="asr-cancelled-stop-cleanup",
+                )
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        continue
+                cleanup.result()
+                raise cancellation
+            return {"ok": True, "state": "stopped", "room_id": self._room_id}
+
+    async def close(self) -> dict:
+        return await self.stop("app_shutdown")
+
+    async def _read_stdout(self, session: _Session) -> None:
+        stream = session.process.stdout
+        assert stream is not None
+        while True:
+            try:
+                line = await stream.readline()
+            except (ValueError, asyncio.LimitOverrunError):
+                await self._protocol_failure(session)
+                return
+            if not line:
+                return
+            try:
+                message = decode_message(line)
+            except ProtocolError:
+                await self._protocol_failure(session)
+                return
+            await self._handle_worker_message(session.session_id, message)
+
+    async def _read_stderr(self, session: _Session) -> None:
+        stream = session.process.stderr
+        assert stream is not None
+        pending = bytearray()
+        discarding = False
+        while True:
+            chunk = await stream.read(STDERR_CHUNK_BYTES)
+            if not chunk:
+                if pending and not discarding:
+                    self._log_stderr(bytes(pending))
+                return
+            for part in chunk.splitlines(keepends=True):
+                if discarding:
+                    if part.endswith((b"\n", b"\r")):
+                        discarding = False
+                    continue
+                pending.extend(part)
+                if len(pending) > MAX_LINE_BYTES:
+                    pending.clear()
+                    discarding = not part.endswith((b"\n", b"\r"))
+                    LOGGER.warning("ASR worker stderr line was discarded")
+                    continue
+                if part.endswith((b"\n", b"\r")):
+                    self._log_stderr(bytes(pending))
+                    pending.clear()
+
+    @staticmethod
+    def _log_stderr(line: bytes) -> None:
+        text = line.decode("utf-8", errors="replace").rstrip("\r\n")
+        if text:
+            LOGGER.warning("ASR worker: %s", redact_sensitive(text))
+
+    async def _wait_for_worker(self, session: _Session) -> None:
+        return_code = await session.process.wait()
+        if session.stop_requested or not self._is_active(session):
+            return
+
+        await self._await_tasks((session.stdout_task, session.stderr_task))
+        if not self._is_active(session):
+            return
+        if return_code != 0 and self._last_error is None:
+            self._set_error(
+                session,
+                self._safe_error("worker_crashed", "语音工作进程异常退出"),
+            )
+        await self._terminate_controller(session, grace_seconds=0.0)
+        await self._finish_session(session, exclude=asyncio.current_task())
+
+    async def _handle_worker_message(self, session_id: str | None, message: dict) -> None:
+        session = self._session
+        if session is None or session.session_id != session_id:
+            return
+
+        message_type = message["type"]
+        data = message["data"]
+        if message_type == "status":
+            state = data.get("state")
+            if state not in _WORKER_STATES:
+                await self._protocol_failure(session)
+                return
+            if self._state != "stopping":
+                self._state = state
+            real_room_id = data.get("real_room_id")
+            if type(real_room_id) is int and real_room_id > 0:
+                self._real_room_id = real_room_id
+            model = data.get("model")
+            if isinstance(model, str) and model:
+                self._model = model[:100]
+            safe_data = {"state": state}
+            message_text = data.get("message")
+            if isinstance(message_text, str):
+                safe_data["message"] = redact_sensitive(message_text[:500])
+            self._queue_event(session, make_message("status", safe_data))
+            return
+
+        if message_type == "transcript":
+            safe_data = {
+                key: data[key]
+                for key in ("id", "room_id", "start_ms", "end_ms", "text", "created_at")
+                if key in data
+            }
+            if not isinstance(safe_data.get("text"), str):
+                await self._protocol_failure(session)
+                return
+            self._queue_event(session, make_message("transcript", safe_data))
+            return
+
+        if message_type == "asr_system":
+            safe_data = {
+                key: redact_sensitive(value[:500]) if isinstance(value, str) else value
+                for key, value in data.items()
+                if key in {"code", "message", "retryable"}
+            }
+            self._queue_event(session, make_message("asr_system", safe_data))
+            return
+
+        if message_type == "error":
+            self._set_error(session, self._normalize_worker_error(data))
+            return
+
+        if message_type == "stopped":
+            if self._state != "stopping":
+                self._state = "stopped"
+            return
+
+        await self._protocol_failure(session)
+
+    async def _protocol_failure(self, session: _Session) -> None:
+        if not self._is_active(session):
+            return
+        self._set_error(
+            session,
+            self._safe_error("worker_protocol_error", "语音工作进程通信异常"),
+        )
+        await self._terminate_controller(session, grace_seconds=0.0)
+
+    def _set_error(self, session: _Session, error: dict) -> None:
+        if not self._is_active(session):
+            return
+        self._last_error = error
+        self._state = "error"
+        self._queue_event(session, self._status_event("error", last_error=error))
+
+    @staticmethod
+    def _safe_error(code: str, message: str, retryable: bool = False) -> dict:
+        return {"code": code, "message": message, "retryable": retryable}
+
+    def _normalize_worker_error(self, data: dict) -> dict:
+        code = data.get("code")
+        if not isinstance(code, str) or not code:
+            code = "worker_error"
+        message = data.get("message")
+        if not isinstance(message, str) or not message:
+            message = "语音工作进程发生错误"
+        return self._safe_error(
+            redact_sensitive(code[:100]),
+            redact_sensitive(message[:500]),
+            bool(data.get("retryable", False)),
+        )
+
+    def _status_event(self, state: str, **extra: object) -> dict:
+        return make_message("status", {"state": state, **extra})
+
+    def _queue_event(self, session: _Session, event: dict | None) -> None:
+        if not self._is_active(session):
+            return
+        try:
+            session.events.put_nowait(event)
+        except asyncio.QueueFull:
+            try:
+                session.events.get_nowait()
+                session.events.task_done()
+            except asyncio.QueueEmpty:
+                pass
+            session.events.put_nowait(event)
+
+    async def _dispatch_events(self, session: _Session) -> None:
+        while True:
+            event = await session.events.get()
+            try:
+                if event is None:
+                    return
+                if not self._is_active(session):
+                    continue
+                try:
+                    await asyncio.wait_for(
+                        self._event_sink(event), timeout=EVENT_SINK_TIMEOUT_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    LOGGER.warning("ASR event sink timed out")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    LOGGER.warning(
+                        "ASR event sink failed: %s", type(error).__name__
+                    )
+            finally:
+                session.events.task_done()
+
+    async def _terminate_controller(
+        self, session: _Session, grace_seconds: float
+    ) -> None:
+        async with session.cleanup_lock:
+            await self._safe_terminate(session.controller, grace_seconds)
+
+    @staticmethod
+    async def _safe_terminate(
+        controller: ProcessTreeController, grace_seconds: float
+    ) -> None:
+        try:
+            await controller.terminate(grace_seconds=grace_seconds)
+        except Exception as error:
+            LOGGER.warning("ASR process cleanup failed: %s", type(error).__name__)
+
+    async def _finish_session(
+        self, session: _Session, exclude: asyncio.Task | None = None
+    ) -> None:
+        if not self._is_active(session):
+            return
+
+        await self._await_tasks(
+            (session.stdout_task, session.stderr_task, session.waiter_task),
+            exclude=exclude,
+        )
+        if not self._is_active(session):
+            return
+        self._state = "stopped"
+        self._queue_event(session, self._status_event("stopped"))
+        self._queue_event(session, None)
+        await self._await_tasks((session.dispatcher_task,))
+        if self._is_active(session):
+            self._session = None
+
+    async def _discard_finished_session(self, session: _Session) -> None:
+        session.stop_requested = True
+        await self._terminate_controller(session, grace_seconds=0.0)
+        await self._finish_session(session)
+
+    async def _cancelled_stop_cleanup(self, session: _Session) -> None:
+        process = session.process
+        if process.stdin is not None:
+            process.stdin.close()
+        await self._terminate_controller(session, grace_seconds=0.0)
+        await self._finish_session(session)
+
+    @staticmethod
+    async def _await_tasks(
+        tasks: Sequence[asyncio.Task | None],
+        exclude: asyncio.Task | None = None,
+    ) -> None:
+        pending = [
+            task
+            for task in tasks
+            if task is not None and task is not exclude and not task.done()
+        ]
+        if pending:
+            _, still_pending = await asyncio.wait(
+                pending, timeout=TASK_DRAIN_TIMEOUT_SECONDS
+            )
+            for task in still_pending:
+                task.cancel()
+        all_tasks = [
+            task for task in tasks if task is not None and task is not exclude
+        ]
+        if all_tasks:
+            await asyncio.gather(*all_tasks, return_exceptions=True)
+
+    def _is_active(self, session: _Session) -> bool:
+        return self._session is session
