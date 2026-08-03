@@ -80,6 +80,18 @@ class FakeController:
         self.process.finish()
 
 
+class FailingCleanupController(FakeController):
+    def __init__(self):
+        super().__init__()
+        self.fail_cleanup = True
+
+    async def terminate(self, grace_seconds=3.0):
+        self.terminate_calls += 1
+        if self.fail_cleanup:
+            raise RuntimeError("SESSDATA=cleanup-exception-secret")
+        self.process.finish()
+
+
 @pytest.mark.asyncio
 async def test_manager_start_receives_events_and_stop_is_complete():
     events = []
@@ -271,6 +283,180 @@ async def test_cancelled_stop_still_terminates_mocked_child(monkeypatch):
         await manager.stop()
 
     assert cleaned_before_test_cleanup
+
+
+@pytest.mark.asyncio
+async def test_cleanup_failure_retains_live_child_ownership_and_reports_error(monkeypatch):
+    FailingCleanupController.instances.clear()
+    monkeypatch.setattr(
+        manager_module, "ProcessTreeController", FailingCleanupController
+    )
+    monkeypatch.setattr(manager_module, "STOP_TIMEOUT_SECONDS", 0.01)
+    manager = AsrManager(lambda event: asyncio.sleep(0), worker_argv=["fake-worker"])
+    await manager.start(123456)
+    controller = FailingCleanupController.instances[0]
+
+    result = await manager.stop()
+
+    assert result == {
+        "ok": False,
+        "state": "error",
+        "room_id": 123456,
+        "error": "worker_cleanup_failed",
+    }
+    assert controller.process.returncode is None
+    assert manager._session_id is not None
+    assert manager.snapshot()["last_error"] == {
+        "code": "worker_cleanup_failed",
+        "message": "语音工作进程清理失败",
+        "retryable": True,
+    }
+    assert "cleanup-exception-secret" not in repr(result) + repr(manager.snapshot())
+
+    controller.fail_cleanup = False
+    assert (await manager.stop())["ok"] is True
+    assert manager._session_id is None
+
+
+@pytest.mark.asyncio
+async def test_unknown_valid_worker_event_is_ignored_without_stopping_child(caplog):
+    caplog.set_level(logging.WARNING, logger="web_bot.asr.manager")
+    events = []
+
+    async def sink(event):
+        events.append(event)
+
+    manager = AsrManager(sink, worker_argv=worker_argv("unknown-event"))
+    await manager.start(123456)
+    await wait_for_state(manager, "running")
+    await wait_for(lambda: any(event["type"] == "transcript" for event in events))
+
+    assert manager.snapshot()["last_error"] is None
+    assert manager.snapshot()["running"] is True
+    assert "future_extension" in caplog.text
+    assert "future-secret" not in caplog.text
+    assert "cdn.invalid" not in caplog.text
+    await manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_worker_controlled_output_is_recursively_sanitized_and_bounded():
+    events = []
+
+    async def sink(event):
+        events.append(event)
+
+    manager = AsrManager(sink, worker_argv=worker_argv())
+    await manager.start(123456)
+    await wait_for_state(manager, "running")
+    session_id = manager._session_id
+
+    await manager._handle_worker_message(
+        session_id,
+        make_message(
+            "status",
+            {
+                "state": "running",
+                "model": "https://cdn.invalid/model.bin?token=model-secret",
+                "message": "Authorization Bearer status-secret",
+            },
+        ),
+    )
+    await manager._handle_worker_message(
+        session_id,
+        make_message(
+            "transcript",
+            {
+                "id": "SESSDATA=id-secret",
+                "room_id": 123456,
+                "start_ms": 0,
+                "end_ms": 1000,
+                "text": "Bearer transcript-secret",
+                "created_at": "https://cdn.invalid/live.flv?token=time-secret",
+            },
+        ),
+    )
+    await wait_for(
+        lambda: any(
+            event["type"] == "transcript"
+            and isinstance(event["data"].get("id"), str)
+            and event["data"]["id"].startswith("SESSDATA=")
+            for event in events
+        )
+    )
+
+    rendered = repr(manager.snapshot()) + repr(events)
+    for secret in (
+        "model-secret",
+        "status-secret",
+        "id-secret",
+        "transcript-secret",
+        "time-secret",
+    ):
+        assert secret not in rendered
+    assert "https://" not in rendered
+    assert len(manager.snapshot()["model"]) <= 100
+    await manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_resistant_sink_cannot_deadlock_stop(monkeypatch):
+    monkeypatch.setattr(manager_module, "EVENT_SINK_TIMEOUT_SECONDS", 0.01)
+    sink_started = asyncio.Event()
+    cancellation_seen = asyncio.Event()
+    release_sink = asyncio.Event()
+
+    async def resistant_sink(event):
+        sink_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancellation_seen.set()
+            await release_sink.wait()
+
+    manager = AsrManager(resistant_sink, worker_argv=worker_argv())
+    await manager.start(123456)
+    await wait_for_state(manager, "running")
+    await wait_for(sink_started.is_set)
+
+    stopping = asyncio.create_task(manager.stop())
+    done, _ = await asyncio.wait({stopping}, timeout=0.3)
+    completed_within_bound = stopping in done
+    release_sink.set()
+    if not stopping.done():
+        await asyncio.wait_for(stopping, timeout=2)
+
+    assert cancellation_seen.is_set()
+    assert completed_within_bound
+    assert manager._session_id is None
+
+
+@pytest.mark.asyncio
+async def test_snapshot_and_delivered_error_are_defensive_deep_copies():
+    events = []
+
+    async def mutating_sink(event):
+        events.append(event)
+        last_error = event.get("data", {}).get("last_error")
+        if last_error:
+            last_error["code"] = "sink-tampered"
+            last_error["nested"] = {"secret": "SESSDATA=injected"}
+
+    manager = AsrManager(mutating_sink, worker_argv=worker_argv("crash"))
+    await manager.start(123456)
+    await wait_for_state(manager, "stopped")
+    await wait_for(lambda: manager._session_id is None)
+
+    first = manager.snapshot()
+    first["last_error"]["code"] = "caller-tampered"
+    first["last_error"]["nested"] = {"secret": "Bearer injected"}
+    second = manager.snapshot()
+
+    assert second["last_error"] == {
+        "code": "fake_worker_crash",
+        "message": "测试工作进程异常退出",
+        "retryable": False,
+    }
 
 
 @pytest.mark.asyncio

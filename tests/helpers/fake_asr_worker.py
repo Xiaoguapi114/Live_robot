@@ -24,7 +24,14 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--mode",
-        choices=("normal", "crash", "malformed", "stderr-secret", "ignore-stop"),
+        choices=(
+            "normal",
+            "crash",
+            "malformed",
+            "stderr-secret",
+            "ignore-stop",
+            "unknown-event",
+        ),
         default="normal",
     )
     args = parser.parse_args()
@@ -56,6 +63,11 @@ def main() -> int:
 
     emit("status", {"state": "loading_model", "message": "正在加载测试模型"})
     emit("status", {"state": "running", "message": "测试工作进程运行中"})
+    if args.mode == "unknown-event":
+        emit(
+            "future_extension",
+            {"message": "Bearer future-secret", "url": "https://cdn.invalid/x?t=secret"},
+        )
     emit(
         "transcript",
         {
