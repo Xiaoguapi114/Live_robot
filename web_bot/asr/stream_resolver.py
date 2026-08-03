@@ -178,26 +178,33 @@ def _build_stream_url(codec_info: dict[str, Any]) -> str | None:
         host, extra = item.get("host"), item.get("extra")
         if not isinstance(host, str) or not isinstance(extra, str):
             continue
-        try:
-            parsed = urlsplit(host)
-            parsed.port
-        except ValueError:
-            continue
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not parsed.netloc
-            or not parsed.hostname
-            or parsed.path
-            or parsed.query
-            or parsed.fragment
-            or parsed.username is not None
-            or parsed.password is not None
-        ):
+        if not _is_canonical_http_origin(host):
             continue
         if "?" in base_url or "#" in base_url or "#" in extra:
             continue
-        return f"{host.rstrip('/')}/{base_url.lstrip('/')}" + extra
+        return f"{host}/{base_url.lstrip('/')}" + extra
     return None
+
+
+def _is_canonical_http_origin(value: str) -> bool:
+    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        return False
+    try:
+        parsed = urlsplit(value)
+        parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme in {"http", "https"}
+        and bool(parsed.netloc)
+        and bool(parsed.hostname)
+        and parsed.path == ""
+        and parsed.query == ""
+        and parsed.fragment == ""
+        and parsed.username is None
+        and parsed.password is None
+        and value == f"{parsed.scheme}://{parsed.netloc}"
+    )
 
 
 def _candidate_priority(candidate: tuple[str, str, str, str]) -> int:

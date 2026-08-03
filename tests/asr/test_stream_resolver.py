@@ -197,6 +197,34 @@ def test_resolver_skips_non_origin_hosts_and_uses_valid_fallback(
     assert rejected_value not in result.stream_url
 
 
+@pytest.mark.parametrize(
+    "host",
+    [
+        "https://example.invalid?",
+        "https://example.invalid#",
+        " https://example.invalid",
+        "\x00https://example.invalid",
+        "https://exam\rple.invalid",
+        "https://exam\nple.invalid",
+        "https://exam\tple.invalid",
+        "https://example.invalid ",
+    ],
+)
+def test_resolver_skips_noncanonical_origin_text_and_uses_valid_fallback(
+    host, live_session, play_info
+):
+    streams = play_info["data"]["playurl_info"]["playurl"]["stream"]
+    streams[1]["format"][0]["codec"][0]["url_info"][0]["host"] = host
+    live_session.play_info = FakeResponse(play_info)
+
+    result = resolve_stream(123456, session=live_session)
+
+    assert result.protocol == "http_hls"
+    assert result.format == "fmp4"
+    assert result.codec == "hev"
+    assert result.stream_url == "https://fallback.invalid/live-bvc/fallback.m4s?token=fallback"
+
+
 def test_resolver_hides_transport_exception_chain_details():
     class TransportFailingSession:
         headers = {}
