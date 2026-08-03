@@ -1,0 +1,56 @@
+{
+  "code": 0,
+  "message": "0",
+  "ttl": 1,
+  "data": {
+    "room_id": 654321,
+    "short_id": 88,
+    "uid": 10001,
+    "live_status": 1,
+    "playurl_info": {
+      "conf_json": "{\"fixture\":true}",
+      "playurl": {
+        "cid": 654321,
+        "g_qn_desc": [{"qn": 10000, "desc": "original"}],
+        "stream": [
+          {
+            "protocol_name": "http_hls",
+            "format": [
+              {
+                "format_name": "fmp4",
+                "codec": [
+                  {
+                    "codec_name": "hev",
+                    "current_qn": 10000,
+                    "accept_qn": [10000],
+                    "base_url": "/live-bvc/fallback.m4s",
+                    "url_info": [{"host": "https://fallback.invalid", "extra": "?token=fallback"}]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "protocol_name": "http_stream",
+            "format": [
+              {
+                "format_name": "flv",
+                "codec": [
+                  {
+                    "codec_name": "avc",
+                    "current_qn": 10000,
+                    "accept_qn": [10000, 400],
+                    "base_url": "/live-bvc/stream.flv",
+                    "url_info": [
+                      {"host": "https://example.invalid", "extra": "?token=fixture&expires=1"}
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}
