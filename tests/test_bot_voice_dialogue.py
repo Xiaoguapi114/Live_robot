@@ -86,6 +86,14 @@ def install_reply_spies(monkeypatch, bot, *, reply="自然回复", send_result=T
     return calls
 
 
+def install_model_create(bot, create):
+    bot.client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=create),
+        )
+    )
+
+
 def test_missing_voice_config_keys_use_exact_defaults_without_rewriting_file(
     isolated_bot_config,
 ):
@@ -357,6 +365,144 @@ def test_voice_mode_adds_fixed_system_instruction_without_transcript_leak(live_b
         for message in messages
         if message["role"] == "system"
     )
+
+
+async def test_real_voice_pipeline_keeps_all_voice_text_in_user_role_with_one_budget(
+    monkeypatch, fixed_clock, live_bot
+):
+    bot, events = live_bot
+    history_old = "OLD_VOICE_MARKER_" + "丙" * 500
+    history_recent = "RECENT_VOICE_MARKER_" + "乙" * 300
+    normal_danmaku = "普通弹幕长期记忆"
+    normal_bot_reply = "普通机器人长期回复"
+    bot.all_chat_memory.extend(
+        [
+            {"ts": 1.0, "user": "主播语音", "text": history_old, "kind": "voice_trigger"},
+            {"ts": 2.0, "user": "观众", "text": normal_danmaku, "kind": "danmaku"},
+            {"ts": 3.0, "user": "主播语音", "text": history_recent, "kind": "voice_trigger"},
+            {"ts": 4.0, "user": bot_module.BOT_NAME, "text": normal_bot_reply, "kind": "bot_reply"},
+        ]
+    )
+    current_trigger = "CURRENT_VOICE_MARKER_" + "甲" * 1350
+    current_follow_up = "CURRENT_FOLLOWUP_MARKER_" + "丁" * 100
+    request = VoiceReplyRequest(
+        room_id=ROOM_ID,
+        session_generation="generation-a",
+        transcript_ids=(1, 2),
+        texts=(current_trigger, current_follow_up),
+        created_monotonic=90.0,
+        expires_monotonic=130.0,
+    )
+    captured_messages = []
+
+    async def create(**kwargs):
+        captured_messages.append(kwargs["messages"])
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="这句自然回复长度足够了"),
+                    finish_reason="stop",
+                )
+            ]
+        )
+
+    sent = []
+    install_model_create(bot, create)
+    monkeypatch.setattr(
+        bot,
+        "send_danmaku_to_bilibili",
+        lambda text, room_id: sent.append((text, room_id)) or True,
+    )
+    bot.put_voice_reply(request)
+
+    processed = await bot_module.process_reply_round(ROOM_ID, bot)
+
+    assert processed is True
+    assert len(captured_messages) == 1
+    messages = captured_messages[0]
+    system_content = "\n".join(
+        message["content"] for message in messages if message["role"] == "system"
+    )
+    user_messages = [
+        message["content"] for message in messages if message["role"] == "user"
+    ]
+    assert len(user_messages) == 1
+    user_content = user_messages[0]
+    assert normal_danmaku in system_content
+    assert normal_bot_reply in system_content
+    for marker in (
+        "OLD_VOICE_MARKER_",
+        "RECENT_VOICE_MARKER_",
+        "CURRENT_VOICE_MARKER_",
+        "CURRENT_FOLLOWUP_MARKER_",
+    ):
+        assert marker not in system_content
+    assert user_content.count("CURRENT_VOICE_MARKER_") == 1
+    assert user_content.count("CURRENT_FOLLOWUP_MARKER_") == 1
+    assert user_content.count("RECENT_VOICE_MARKER_") == 1
+    assert len(user_content) <= 2000
+    voice_payload_chars = sum(
+        len(line.split("] ", 1)[1])
+        for line in user_content.splitlines()
+        if line.startswith(("[触发字幕]", "[后续字幕 ", "[历史主播语音 "))
+        and "] " in line
+    )
+    assert voice_payload_chars <= 2000
+    memory_text = "\n".join(request.texts)
+    assert sum(
+        record.get("kind") == "voice_trigger"
+        and record.get("user") == "主播语音"
+        and record.get("text") == memory_text
+        for record in bot.all_chat_memory
+    ) == 1
+    assert sent == [("这句自然回复长度足够了", ROOM_ID)]
+    assert [event["stage"] for event in events] == ["processing", "sent"]
+
+
+async def test_real_voice_pipeline_persists_trigger_when_model_create_fails(
+    monkeypatch, fixed_clock, live_bot
+):
+    bot, events = live_bot
+    current_text = "FAILED_MODEL_VOICE_MARKER_主播问题"
+    request = VoiceReplyRequest(
+        room_id=ROOM_ID,
+        session_generation="generation-a",
+        transcript_ids=(1,),
+        texts=(current_text,),
+        created_monotonic=90.0,
+        expires_monotonic=130.0,
+    )
+    captured_messages = []
+
+    async def create(**kwargs):
+        captured_messages.append(kwargs["messages"])
+        raise RuntimeError("model unavailable")
+
+    send_calls = []
+    install_model_create(bot, create)
+    monkeypatch.setattr(
+        bot,
+        "send_danmaku_to_bilibili",
+        lambda text, room_id: send_calls.append((text, room_id)) or True,
+    )
+    bot.put_voice_reply(request)
+
+    processed = await bot_module.process_reply_round(ROOM_ID, bot)
+
+    assert processed is True
+    assert len(captured_messages) == 1
+    assert all(
+        current_text not in message["content"]
+        for message in captured_messages[0]
+        if message["role"] == "system"
+    )
+    assert sum(
+        record.get("kind") == "voice_trigger"
+        and record.get("text") == current_text
+        for record in bot.all_chat_memory
+    ) == 1
+    assert send_calls == []
+    assert [event["stage"] for event in events] == ["processing", "failed"]
 
 
 async def test_voice_processing_records_one_trigger_memory_even_when_model_fails(

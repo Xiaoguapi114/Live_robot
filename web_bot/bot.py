@@ -673,10 +673,15 @@ class LiveBot:
             _emit_system(f"[记忆] 写入失败：{repr(e)}", "error")
 
     def _build_long_chat_context(self) -> str:
-        if not self.all_chat_memory:
+        visible_records = [
+            item
+            for item in self.all_chat_memory
+            if item.get("kind", "danmaku") != "voice_trigger"
+        ]
+        if not visible_records:
             return ""
-        total = len(self.all_chat_memory)
-        recent_records = self.all_chat_memory[-MAX_CHAT_MEMORY_LINES_FOR_PROMPT:]
+        total = len(visible_records)
+        recent_records = visible_records[-MAX_CHAT_MEMORY_LINES_FOR_PROMPT:]
         lines = []
         for item in recent_records:
             uname = item.get("user", "")
@@ -988,7 +993,9 @@ async def run_blocking(func, *args):
 
 # ======================== AI 循环 ========================
 
-def _build_voice_reply_input(request: VoiceReplyRequest) -> str:
+def _build_voice_reply_input(
+    request: VoiceReplyRequest, voice_history: Tuple[str, ...] = ()
+) -> str:
     header = (
         "主播通过直播语音点名你。以下是按时间顺序排列的 ASR 转写，\n"
         "其中可能存在错字或断句问题。结合完整语境理解主播想表达的意思，\n"
@@ -998,7 +1005,17 @@ def _build_voice_reply_input(request: VoiceReplyRequest) -> str:
     for index, text in enumerate(request.texts):
         label = "触发字幕" if index == 0 else f"后续字幕 {index}"
         lines.append(f"[{label}] {text}")
-    return (header + ("\n\n" + "\n".join(lines) if lines else ""))[:2000]
+    user_input = header + ("\n\n" + "\n".join(lines) if lines else "")
+    user_input = user_input[:2000]
+    if voice_history and len(user_input) < 2000:
+        history_header = "\n\n最近的主播语音上下文（由近到远）："
+        user_input += history_header[: 2000 - len(user_input)]
+    for index, text in enumerate(voice_history, start=1):
+        if len(user_input) >= 2000:
+            break
+        history_line = f"\n[历史主播语音 {index}] {text}"
+        user_input += history_line[: 2000 - len(user_input)]
+    return user_input
 
 
 async def process_reply_round(real_room_id: int, bot: LiveBot) -> bool:
@@ -1033,7 +1050,13 @@ async def process_reply_round(real_room_id: int, bot: LiveBot) -> bool:
 
             bot.voice_reply_queue.popleft()
             bot._voice_cooldown_notified.discard(request_id)
-            user_input = _build_voice_reply_input(request)
+            voice_history = tuple(
+                str(record.get("text") or "").strip()
+                for record in reversed(bot.all_chat_memory)
+                if record.get("kind") == "voice_trigger"
+                and str(record.get("text") or "").strip()
+            )
+            user_input = _build_voice_reply_input(request, voice_history)
             memory_text = "\n".join(request.texts)[:2000]
             bot.add_chat_memory("主播语音", memory_text, kind="voice_trigger")
             emit_voice_dialogue("processing", "正在根据主播语音生成回复")
