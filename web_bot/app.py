@@ -32,6 +32,11 @@ from .asr.options import (
     normalize_initial_prompt,
 )
 from .asr.protocol import redact_sensitive
+from .voice_dialogue import (
+    VoiceDialogueCoordinator,
+    VoiceDialogueRuntime,
+    VoiceReplyRequest,
+)
 
 
 ASR_WS_QUEUE_MAXSIZE = 64
@@ -221,6 +226,9 @@ async def _handle_asr_event(event: dict) -> None:
             return
         app.state.asr_recent_events.append(public_event)
 
+    if event_type in {"asr_status", "transcript"}:
+        await app.state.voice_dialogue_coordinator.handle_asr_event(public_event)
+
     for client in list(app.state.asr_ws_clients):
         for reset_event in outgoing:
             _enqueue_asr_event(client, reset_event)
@@ -278,7 +286,9 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        await _app.state.voice_dialogue_coordinator.close()
         await _app.state.asr_manager.close()
+        bot_engine.set_output_queue(None)
 
 
 app = FastAPI(title="Bilibili Live Bot", lifespan=lifespan)
@@ -307,6 +317,40 @@ app.state.asr_recent_events = deque(maxlen=ASR_RECENT_EVENT_LIMIT)
 app.state.asr_session_generation = None
 app.state.asr_lifecycle_state = "stopped"
 app.state.asr_manager = AsrManager(_handle_asr_event)
+
+
+def _voice_dialogue_runtime() -> VoiceDialogueRuntime:
+    return VoiceDialogueRuntime(
+        enabled=bot_engine.ENABLE_VOICE_MENTION_REPLY,
+        trigger_names=tuple(bot_engine.BOT_MENTION_NAMES),
+        bot_running=app.state.bot_running,
+        bot_real_room_id=app.state.bot_real_room_id,
+    )
+
+
+def _submit_voice_reply(request: VoiceReplyRequest) -> str:
+    bot = app.state.bot_instance
+    if not (
+        app.state.bot_running
+        and isinstance(bot, bot_engine.LiveBot)
+        and app.state.bot_real_room_id == request.room_id
+        and bot.room_id == request.room_id
+    ):
+        return "unavailable"
+    return bot.put_voice_reply(request)
+
+
+def _emit_voice_dialogue(stage: str, data: dict) -> None:
+    payload = dict(data)
+    message = str(payload.pop("message", ""))
+    bot_engine.emit_voice_dialogue(stage, message, **payload)
+
+
+app.state.voice_dialogue_coordinator = VoiceDialogueCoordinator(
+    _voice_dialogue_runtime,
+    _submit_voice_reply,
+    _emit_voice_dialogue,
+)
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -630,6 +674,11 @@ async def save_config(req: dict):
         cfg = req.get("config", {})
         bot_engine.save_config_dict(cfg)
         bot_engine.apply_config(cfg)
+        if not bot_engine.ENABLE_VOICE_MENTION_REPLY:
+            bot = app.state.bot_instance
+            if bot is not None:
+                bot.clear_voice_replies()
+        await app.state.voice_dialogue_coordinator.on_config_changed()
         return {"ok": True}
     except Exception as e:
         return {"ok": False, "error": str(e)}
@@ -928,6 +977,10 @@ async def stop_bot():
         # 等待任务取消完成
         await asyncio.gather(*app.state.bot_tasks, return_exceptions=True)
 
+        bot = app.state.bot_instance
+        if bot is not None:
+            bot.clear_voice_replies()
+        await app.state.voice_dialogue_coordinator.on_bot_stopped()
         app.state.bot_tasks = []
         app.state.bot_instance = None
         app.state.bot_room_id = None

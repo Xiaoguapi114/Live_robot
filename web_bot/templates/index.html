@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Bilibili Live Bot</title>
 <link rel="icon" href="/static/logo/pipi.jpg">
-<link rel="stylesheet" href="/static/css/style.css?v=20260809-asr-language-prompt">
+<link rel="stylesheet" href="/static/css/style.css?v=20260809-voice-dialogue">
 </head>
 <body>
 
@@ -167,6 +167,18 @@
         <div class="field">
           <label class="field-label">忽略关键词 · 逗号分隔</label>
           <input type="text" class="input" id="cfg-ignored_keywords">
+        </div>
+        <div class="field-row voice-config-row">
+          <div class="field">
+            <label class="checkbox-field" for="cfg-enable_voice_mention_reply">
+              <input type="checkbox" id="cfg-enable_voice_mention_reply">
+              <span>启用主播语音点名回复</span>
+            </label>
+          </div>
+          <div class="field">
+            <label class="field-label" for="cfg-voice_reply_min_gap_sec">语音回复最小间隔（秒）</label>
+            <input type="number" class="input" id="cfg-voice_reply_min_gap_sec" value="15" min="1" max="600">
+          </div>
         </div>
       </div>
       <div class="actions">
@@ -433,7 +445,7 @@
 <div class="toast-container" id="toast-container"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
-<script src="/static/js/app.js?v=20260809-asr-language-prompt"></script>
+<script src="/static/js/app.js?v=20260809-voice-dialogue"></script>
 
 </body>
 </html>

@@ -1115,6 +1115,36 @@ select.input option {
 .log-line.info.ok { color: var(--green); }
 .log-line.info.warn { color: var(--amber); }
 .log-line.info.err { color: var(--red); }
+.log-line.voice {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  color: #bdefff;
+  background: rgba(67,217,255,0.07);
+}
+.log-line.voice::before {
+  content: "🎙";
+  flex: 0 0 auto;
+  color: var(--cyan);
+  font-style: normal;
+}
+.log-line.voice.warn { color: var(--amber); background: rgba(255,209,102,0.08); }
+.log-line.voice.err { color: var(--red); background: rgba(255,107,122,0.08); }
+
+.checkbox-field {
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text);
+  font: 700 13.5px var(--font);
+  cursor: pointer;
+}
+.checkbox-field input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
 
 /* Toast */
 .toast-container {

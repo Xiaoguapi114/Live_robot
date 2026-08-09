@@ -379,7 +379,8 @@ const CONFIG_KEYS = [
   'chat_memory_dir', 'max_chat_memory_lines_for_prompt',
   'max_chat_memory_chars_for_prompt',
   'min_reply_chars', 'max_reply_chars',
-  'bot_name', 'bot_mention_names', 'ignored_keywords'
+  'bot_name', 'bot_mention_names', 'ignored_keywords',
+  'enable_voice_mention_reply', 'voice_reply_min_gap_sec'
 ];
 
 let configLoaded = false;
@@ -600,7 +601,9 @@ function getFormConfig() {
     const el = document.getElementById('cfg-' + key);
     if (!el) continue;
     let val = el.value;
-    if (key === 'room_id') {
+    if (el.type === 'checkbox') {
+      cfg[key] = el.checked;
+    } else if (key === 'room_id') {
       cfg[key] = parseRoomIdValue(val);
       if (cfg[key]) el.value = String(cfg[key]);
     } else if (el.tagName === 'SELECT' && (val === 'true' || val === 'false')) {
@@ -631,7 +634,8 @@ function fillForm(cfg) {
   for (const key of CONFIG_KEYS) {
     const el = document.getElementById('cfg-' + key);
     if (!el || cfg[key] === undefined) continue;
-    el.value = typeof cfg[key] === 'boolean' ? (cfg[key] ? 'true' : 'false') : String(cfg[key]);
+    if (el.type === 'checkbox') el.checked = cfg[key] === true;
+    else el.value = typeof cfg[key] === 'boolean' ? (cfg[key] ? 'true' : 'false') : String(cfg[key]);
   }
   renderApiKeyProfiles(cfg.active_api_key_profile || apiKeyProfiles[0]?.name || '');
   normalizeRoomIdInput();
@@ -781,6 +785,20 @@ async function updateMonitorButtons() {
 
 let logCount = 0;
 
+const VOICE_DIALOGUE_STAGES = {
+  detected: { prefix: '检测到语音点名' },
+  collecting: { prefix: '正在收集后续语音' },
+  queued: { prefix: '语音回复已排队' },
+  queue_full: { prefix: '语音回复队列已满', level: 'warning' },
+  room_mismatch: { prefix: '直播间不一致', level: 'warning' },
+  cancelled: { prefix: '语音对话已取消', level: 'warning' },
+  processing: { prefix: '正在生成语音回复' },
+  cooldown: { prefix: '语音回复冷却中', level: 'warning' },
+  expired: { prefix: '语音回复已过期', level: 'warning' },
+  sent: { prefix: '语音回复已发送' },
+  failed: { prefix: '语音回复失败', level: 'error' },
+};
+
 function connectMonitorWS() {
   if (wsMonitor && wsMonitor.readyState === WebSocket.OPEN) return;
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -805,6 +823,13 @@ function handleWSMessage(msg) {
     addLogLine('info', msg.data.msg, msg.data.level);
   } else if (msg.type === 'danmaku') {
     addLogLine(msg.data.kind, `${msg.data.user}: ${msg.data.text}`);
+  } else if (msg.type === 'voice_dialogue') {
+    const stage = VOICE_DIALOGUE_STAGES[msg.data?.stage];
+    if (!stage) return;
+    const text = msg.data.stage === 'sent'
+      ? stage.prefix
+      : `${stage.prefix} · ${String(msg.data.message || '')}`;
+    addLogLine('voice', text, stage.level);
   } else if (msg.type === 'status') {
     updateMonitorButtons();
     return;
@@ -829,6 +854,11 @@ function addLogLine(kind, text, level) {
   else if (kind === 'bot_reply') cls += ' bot';
   else if (kind === 'bot_reply_failed') cls += ' fail';
   else if (kind === 'ignored' || kind === 'self') cls += ' muted';
+  else if (kind === 'voice') {
+    cls += ' voice';
+    if (level === 'warning') cls += ' warn';
+    else if (level === 'error') cls += ' err';
+  }
   else if (kind === 'info') {
     cls += ' info';
     if (level === 'success' || level === 'ok') cls += ' ok';

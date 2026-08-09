@@ -14,6 +14,20 @@ from playwright.sync_api import expect, sync_playwright
 from web_bot import app as app_module
 
 
+class NoopVoiceDialogueCoordinator:
+    async def handle_asr_event(self, _event):
+        pass
+
+    async def on_config_changed(self):
+        pass
+
+    async def on_bot_stopped(self):
+        pass
+
+    async def close(self):
+        pass
+
+
 class FakeAsrManager:
     """A small stateful ASR double that drives the real app event boundary."""
 
@@ -147,20 +161,63 @@ class FakeAsrManager:
         assert self.loop is not None
         asyncio.run_coroutine_threadsafe(complete_stop(), self.loop).result(timeout=2)
 
+    def publish_monitor_messages_to_server(self, messages):
+        async def publish_messages():
+            clients = list(app_module.app.state.ws_clients)
+            assert clients
+            for message in messages:
+                await asyncio.gather(*(client.send_json(message) for client in clients))
+
+        assert self.loop is not None
+        asyncio.run_coroutine_threadsafe(publish_messages(), self.loop).result(timeout=5)
+
 
 @pytest.fixture
 def fake_asr_manager(monkeypatch):
     fake = FakeAsrManager(lambda event: app_module._handle_asr_event(event))
+    config = {
+        "room_id": 654321,
+        "cookie_raw": "configured-cookie",
+        "enable_voice_mention_reply": False,
+        "voice_reply_min_gap_sec": 15,
+    }
+    fake.config = config
     app_module.app.state.asr_manager = fake
+    app_module.app.state.voice_dialogue_coordinator = NoopVoiceDialogueCoordinator()
     app_module.app.state.asr_ws_clients = []
+    app_module.app.state.ws_clients = []
     app_module.app.state.asr_recent_events.clear()
     app_module.app.state.asr_session_generation = None
     app_module.app.state.asr_lifecycle_state = "stopped"
-    monkeypatch.setattr(
-        app_module.bot_engine,
-        "get_config_dict",
-        lambda: {"room_id": 654321, "cookie_raw": "configured-cookie"},
-    )
+    app_module.app.state.bot_running = False
+    app_module.app.state.bot_tasks = []
+    app_module.app.state.bot_instance = None
+    app_module.app.state.bot_room_id = None
+    app_module.app.state.bot_real_room_id = None
+    app_module.app.state.output_queue = asyncio.Queue(maxsize=500)
+    app_module.bot_engine.set_output_queue(app_module.app.state.output_queue)
+    monkeypatch.setattr(app_module.bot_engine, "ENABLE_VOICE_MENTION_REPLY", False)
+    monkeypatch.setattr(app_module.bot_engine, "VOICE_REPLY_MIN_GAP_SEC", 15)
+    monkeypatch.setattr(app_module.bot_engine, "get_config_dict", lambda: dict(config))
+
+    def save_config(value):
+        config.clear()
+        config.update(value)
+
+    def apply_config(value):
+        monkeypatch.setattr(
+            app_module.bot_engine,
+            "ENABLE_VOICE_MENTION_REPLY",
+            value.get("enable_voice_mention_reply", False),
+        )
+        monkeypatch.setattr(
+            app_module.bot_engine,
+            "VOICE_REPLY_MIN_GAP_SEC",
+            value.get("voice_reply_min_gap_sec", 15),
+        )
+
+    monkeypatch.setattr(app_module.bot_engine, "save_config_dict", save_config)
+    monkeypatch.setattr(app_module.bot_engine, "apply_config", apply_config)
     return fake
 
 
@@ -223,8 +280,141 @@ def test_index_exposes_independent_asr_controls(client):
     assert soup.select_one("#subtitle-container").get("aria-live") == "polite"
     stylesheet = soup.select_one('link[href^="/static/css/style.css?"]')["href"]
     script = soup.select_one('script[src^="/static/js/app.js?"]')["src"]
-    assert stylesheet.endswith("?v=20260809-asr-language-prompt")
-    assert script.endswith("?v=20260809-asr-language-prompt")
+    assert stylesheet.endswith("?v=20260809-voice-dialogue")
+    assert script.endswith("?v=20260809-voice-dialogue")
+
+
+def test_basic_settings_expose_voice_dialogue_defaults(client):
+    soup = BeautifulSoup(client.get("/").text, "html.parser")
+
+    enabled = soup.select_one("#cfg-enable_voice_mention_reply")
+    assert enabled is not None
+    assert enabled.get("type") == "checkbox"
+    assert enabled.get("checked") is None
+    min_gap = soup.select_one("#cfg-voice_reply_min_gap_sec")
+    assert min_gap is not None
+    assert min_gap.get("type") == "number"
+    assert min_gap.get("value") == "15"
+    assert min_gap.get("min") == "1"
+    assert min_gap.get("max") == "600"
+
+
+def test_voice_dialogue_config_checkbox_and_gap_round_trip(live_server):
+    base_url, fake = live_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.goto(base_url)
+        page.get_by_role("button", name="基本配置").click()
+        enabled = page.locator("#cfg-enable_voice_mention_reply")
+        min_gap = page.locator("#cfg-voice_reply_min_gap_sec")
+        expect(enabled).not_to_be_checked()
+        expect(min_gap).to_have_value("15")
+
+        enabled.check()
+        min_gap.fill("37")
+        page.locator("#page-basic").get_by_role("button", name="保存配置").click()
+        page.wait_for_function(
+            "() => document.querySelector('#toast-container')?.textContent.includes('配置已保存')"
+        )
+        assert fake.config["enable_voice_mention_reply"] is True
+        assert fake.config["voice_reply_min_gap_sec"] == 37
+
+        enabled.uncheck()
+        min_gap.fill("5")
+        page.locator("#page-basic").get_by_role("button", name="加载配置").click()
+        expect(enabled).to_be_checked()
+        expect(min_gap).to_have_value("37")
+        browser.close()
+
+
+def test_voice_dialogue_monitor_stages_are_safe_distinct_and_bounded(live_server):
+    base_url, fake = live_server
+    stages = (
+        "detected",
+        "collecting",
+        "queued",
+        "queue_full",
+        "room_mismatch",
+        "cancelled",
+        "processing",
+        "cooldown",
+        "expired",
+        "sent",
+        "failed",
+    )
+    xss = '<img id="voice-xss" src=x onerror="window.__voiceXss=true">'
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.goto(base_url)
+        page.evaluate("window.__voiceXss = false")
+        page.evaluate(
+            """
+            async () => {
+              const response = await fetch('/api/asr/start', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ room_id: 456 }),
+              });
+              if (!response.ok) throw new Error(`ASR start failed: ${response.status}`);
+            }
+            """
+        )
+        page.get_by_role("button", name="弹幕监控").click()
+        page.evaluate("connectMonitorWS()")
+        page.wait_for_function("wsMonitor && wsMonitor.readyState === WebSocket.OPEN")
+
+        messages = [
+            {
+                "type": "voice_dialogue",
+                "data": {
+                    "stage": stage,
+                    "message": "语音回复已发送" if stage == "sent" else f"{stage} {xss}",
+                },
+            }
+            for stage in stages
+        ]
+        actual_reply = f"唯一回复 {xss}"
+        messages.append(
+            {
+                "type": "danmaku",
+                "data": {"kind": "bot_reply", "user": "皮皮酱", "text": actual_reply},
+            }
+        )
+        fake.publish_monitor_messages_to_server(messages)
+
+        voice_rows = page.locator("#log-container .log-line.voice")
+        expect(voice_rows).to_have_count(len(stages))
+        for stage in stages:
+            if stage != "sent":
+                expect(voice_rows.filter(has_text=stage)).to_have_count(1)
+        expect(
+            page.locator("#log-container .log-line.voice.warn").filter(
+                has_text="room_mismatch"
+            )
+        ).to_have_count(1)
+        expect(
+            page.locator("#log-container .log-line.voice.err").filter(has_text="failed")
+        ).to_have_count(1)
+        expect(page.locator("#voice-xss")).to_have_count(0)
+        assert page.evaluate("window.__voiceXss") is False
+        assert page.locator("#log-container").inner_text().count("唯一回复") == 1
+        assert page.locator("#log-container").inner_text().count("语音回复已发送") == 1
+
+        fake.publish_monitor_messages_to_server(
+            [
+                {
+                    "type": "system",
+                    "data": {"msg": f"bounded-{index}", "level": "info"},
+                }
+                for index in range(505)
+            ]
+        )
+        expect(page.locator("#log-container .log-line")).to_have_count(500)
+        expect(page.locator("#log-container")).not_to_contain_text("bounded-0")
+        expect(page.locator("#log-container")).to_contain_text("bounded-504")
+        browser.close()
 
 
 def test_asr_javascript_stays_isolated_and_uses_safe_subtitle_nodes():

@@ -5,6 +5,27 @@ from fastapi.testclient import TestClient
 from starlette.datastructures import Headers, URL
 
 from web_bot import app as app_module
+from web_bot.voice_dialogue import VoiceReplyRequest
+
+
+class RecordingVoiceDialogueCoordinator:
+    def __init__(self):
+        self.events = []
+        self.config_changes = 0
+        self.bot_stop_observations = []
+        self.closed = False
+
+    async def handle_asr_event(self, event):
+        self.events.append(event)
+
+    async def on_config_changed(self):
+        self.config_changes += 1
+
+    async def on_bot_stopped(self):
+        self.bot_stop_observations.append(app_module.app.state.bot_instance)
+
+    async def close(self):
+        self.closed = True
 
 
 class FakeAsrManager:
@@ -103,13 +124,25 @@ class FakeAsrManager:
 
 
 @pytest.fixture
-def fake_asr_manager(monkeypatch):
+def fake_voice_dialogue_coordinator():
+    fake = RecordingVoiceDialogueCoordinator()
+    app_module.app.state.voice_dialogue_coordinator = fake
+    return fake
+
+
+@pytest.fixture
+def fake_asr_manager(monkeypatch, fake_voice_dialogue_coordinator):
     fake = FakeAsrManager(lambda event: app_module._handle_asr_event(event))
     app_module.app.state.asr_manager = fake
     app_module.app.state.asr_ws_clients = []
     app_module.app.state.asr_recent_events.clear()
     app_module.app.state.asr_session_generation = None
     app_module.app.state.asr_lifecycle_state = "stopped"
+    app_module.app.state.bot_running = False
+    app_module.app.state.bot_tasks = []
+    app_module.app.state.bot_instance = None
+    app_module.app.state.bot_room_id = None
+    app_module.app.state.bot_real_room_id = None
     monkeypatch.setattr(
         app_module.bot_engine,
         "get_config_dict",
@@ -801,9 +834,161 @@ def test_asr_failed_client_is_removed_without_delaying_other_clients(
     asyncio.run(scenario())
 
 
-def test_lifespan_closes_only_asr_manager(fake_asr_manager):
+def test_handle_asr_event_forwards_only_accepted_sanitized_dialogue_events(
+    fake_asr_manager, fake_voice_dialogue_coordinator
+):
+    generation = "safe-generation"
+
+    async def scenario():
+        await app_module._handle_asr_event(
+            {
+                "type": "status",
+                "data": {
+                    "running": True,
+                    "state": "running",
+                    "room_id": 123,
+                    "real_room_id": 456,
+                    "model": "turbo",
+                    "language": "zh",
+                    "session_generation": generation,
+                },
+            }
+        )
+        await app_module._handle_asr_event(
+            {
+                "type": "transcript",
+                "data": {
+                    "id": "spoken-1",
+                    "room_id": 123,
+                    "start_ms": 0,
+                    "end_ms": 500,
+                    "text": "皮皮酱 https://secret.invalid/token",
+                    "created_at": "2026-08-09T00:00:00Z",
+                    "session_generation": generation,
+                },
+            }
+        )
+        await app_module._handle_asr_event(
+            {"type": "asr_system", "data": {"message": "not dialogue input"}}
+        )
+        await app_module._handle_asr_event(
+            {"type": "transcript", "data": {"id": "malformed"}}
+        )
+        await app_module._handle_asr_event(
+            {"type": "unknown", "data": {"message": "ignored"}}
+        )
+
+    asyncio.run(scenario())
+
+    assert [event["type"] for event in fake_voice_dialogue_coordinator.events] == [
+        "asr_status",
+        "transcript",
+    ]
+    assert fake_voice_dialogue_coordinator.events[1]["data"]["text"] == (
+        "皮皮酱 [REDACTED_URL]"
+    )
+
+
+def test_successful_config_save_notifies_coordinator_after_apply(
+    client, monkeypatch, fake_voice_dialogue_coordinator
+):
+    calls = []
+    cfg = {
+        "enable_voice_mention_reply": False,
+        "voice_reply_min_gap_sec": 15,
+    }
+    monkeypatch.setattr(
+        app_module.bot_engine, "save_config_dict", lambda value: calls.append(("save", value))
+    )
+    monkeypatch.setattr(
+        app_module.bot_engine, "apply_config", lambda value: calls.append(("apply", value))
+    )
+
+    response = client.post("/api/config", json={"config": cfg})
+
+    assert response.json() == {"ok": True}
+    assert calls == [("save", cfg), ("apply", cfg)]
+    assert fake_voice_dialogue_coordinator.config_changes == 1
+
+
+def test_failed_config_save_does_not_notify_coordinator(
+    client, monkeypatch, fake_voice_dialogue_coordinator
+):
+    def fail(_cfg):
+        raise ValueError("invalid config")
+
+    monkeypatch.setattr(app_module.bot_engine, "save_config_dict", fail)
+
+    response = client.post("/api/config", json={"config": {}})
+
+    assert response.json() == {"ok": False, "error": "invalid config"}
+    assert fake_voice_dialogue_coordinator.config_changes == 0
+
+
+def test_bot_stop_clears_voice_queue_and_notifies_before_dropping_instance(
+    fake_asr_manager, fake_voice_dialogue_coordinator
+):
+    class RecordingBot:
+        def __init__(self):
+            self.cleared = 0
+
+        def clear_voice_replies(self):
+            self.cleared += 1
+            return 1
+
+    bot = RecordingBot()
+    app_module.app.state.bot_running = True
+    app_module.app.state.bot_tasks = []
+    app_module.app.state.bot_instance = bot
+    app_module.app.state.bot_real_room_id = 456
+
+    result = asyncio.run(app_module.stop_bot())
+
+    assert result == {"ok": True}
+    assert bot.cleared == 1
+    assert fake_voice_dialogue_coordinator.bot_stop_observations == [bot]
+    assert app_module.app.state.bot_instance is None
+
+
+def test_voice_reply_submission_requires_current_running_bot_and_exact_room(
+    fake_asr_manager
+):
+    request = VoiceReplyRequest(456, "g1", (1,), ("皮皮酱",), 1.0, 31.0)
+    bot = object.__new__(app_module.bot_engine.LiveBot)
+    bot.room_id = 456
+    recorded = []
+    bot.put_voice_reply = lambda value: recorded.append(value) or "queued"
+    app_module.app.state.bot_instance = bot
+    app_module.app.state.bot_real_room_id = 456
+
+    assert app_module._submit_voice_reply(request) == "unavailable"
+    app_module.app.state.bot_running = True
+    assert app_module._submit_voice_reply(request) == "queued"
+    assert recorded == [request]
+
+    app_module.app.state.bot_real_room_id = 789
+    assert app_module._submit_voice_reply(request) == "unavailable"
+    assert recorded == [request]
+
+
+def test_voice_feature_enablement_does_not_couple_asr_start_to_bot_config(
+    client, fake_asr_manager, monkeypatch
+):
+    monkeypatch.setattr(app_module.bot_engine, "ENABLE_VOICE_MENTION_REPLY", True)
+
+    response = client.post("/api/asr/start", json={"room_id": 123456})
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert fake_asr_manager.started_with == (123456, "configured-cookie", "zh", "")
+
+
+def test_lifespan_closes_coordinator_and_asr_manager(
+    fake_asr_manager, fake_voice_dialogue_coordinator
+):
     with TestClient(app_module.app):
         pass
 
+    assert fake_voice_dialogue_coordinator.closed is True
     assert fake_asr_manager.closed is True
     assert fake_asr_manager.stop_reasons == ["app_shutdown"]
