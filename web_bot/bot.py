@@ -17,7 +17,7 @@ import time
 import urllib.parse
 import zlib
 from collections import deque
-from typing import Deque, Optional, Set, Tuple
+from typing import Deque, Literal, Optional, Set, Tuple
 
 import requests
 import websockets
@@ -29,6 +29,7 @@ from web_bot.bili_emoticons import (
     fix_broken_bili_emoticon as _fix_broken_bili_emoticon,
     is_bili_emoticon_message,
 )
+from web_bot.voice_dialogue import VoiceReplyRequest
 
 # ======================== 输出队列（WebSocket 推送） ========================
 
@@ -53,6 +54,10 @@ def _emit(etype: str, data: dict) -> None:
 def _emit_system(msg: str, level: str = "info") -> None:
     print(msg)
     _emit("system", {"msg": msg, "level": level})
+
+
+def emit_voice_dialogue(stage: str, message: str, **data: object) -> None:
+    _emit("voice_dialogue", {"stage": stage, "message": message, **data})
 
 
 # ======================== 全局配置变量 ========================
@@ -92,6 +97,8 @@ USE_LATEST_N_DANMAKU = 10
 SEND_MIN_GAP_SEC = 60
 SEND_JITTER_SEC = 10
 MAX_BACKOFF_SEC = 10 * 60
+ENABLE_VOICE_MENTION_REPLY = False
+VOICE_REPLY_MIN_GAP_SEC = 15
 
 MEMORY_LIMIT = 20
 ENABLE_PERSISTENT_CHAT_MEMORY = True
@@ -196,6 +203,18 @@ def _normalize_api_key_profiles(value) -> list:
     return profiles
 
 
+def normalize_voice_reply_enabled(value=False) -> bool:
+    if type(value) is not bool:
+        raise ValueError("enable_voice_mention_reply 必须是布尔值。")
+    return value
+
+
+def normalize_voice_reply_min_gap(value=15) -> int:
+    if type(value) is not int or not 1 <= value <= 600:
+        raise ValueError("voice_reply_min_gap_sec 必须是 1 到 600 的整数。")
+    return value
+
+
 def _select_profile_api_key(profiles: list, active_name: str) -> str:
     active_name = str(active_name or "").strip()
     for item in profiles:
@@ -206,23 +225,35 @@ def _select_profile_api_key(profiles: list, active_name: str) -> str:
 
 def get_config_dict() -> dict:
     """读取配置文件返回字典。"""
+    defaults = {
+        "persona_user_prompt": DEFAULT_PERSONA_USER_PROMPT,
+        "enable_voice_mention_reply": False,
+        "voice_reply_min_gap_sec": 15,
+    }
     path = _config_path()
     if not os.path.exists(path):
-        return {"persona_user_prompt": DEFAULT_PERSONA_USER_PROMPT}
+        return defaults
     try:
         with open(path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
         if isinstance(cfg, dict):
-            cfg.setdefault("persona_user_prompt", DEFAULT_PERSONA_USER_PROMPT)
+            for key, value in defaults.items():
+                cfg.setdefault(key, value)
             return cfg
-        return {"persona_user_prompt": DEFAULT_PERSONA_USER_PROMPT}
+        return defaults
     except Exception:
-        return {"persona_user_prompt": DEFAULT_PERSONA_USER_PROMPT}
+        return defaults
 
 
 def save_config_dict(cfg: dict) -> None:
     """保存配置字典到 JSON 文件。"""
     cfg = dict(cfg or {})
+    cfg["enable_voice_mention_reply"] = normalize_voice_reply_enabled(
+        cfg.get("enable_voice_mention_reply", False)
+    )
+    cfg["voice_reply_min_gap_sec"] = normalize_voice_reply_min_gap(
+        cfg.get("voice_reply_min_gap_sec", 15)
+    )
     if "room_id" in cfg:
         cfg["room_id"] = normalize_room_id(cfg.get("room_id"), ROOM_ID)
     cfg["api_key_profiles"] = _normalize_api_key_profiles(cfg.get("api_key_profiles", []))
@@ -242,10 +273,18 @@ def apply_config(cfg: dict) -> None:
     global TRIGGER_NEW_DANMAKU_COUNT, USE_LATEST_N_DANMAKU
     global SEND_MIN_GAP_SEC, SEND_JITTER_SEC
     global MAX_BACKOFF_SEC, MEMORY_LIMIT, ENABLE_PERSISTENT_CHAT_MEMORY
+    global ENABLE_VOICE_MENTION_REPLY, VOICE_REPLY_MIN_GAP_SEC
     global CHAT_MEMORY_DIR, MAX_CHAT_MEMORY_LINES_FOR_PROMPT, MAX_CHAT_MEMORY_CHARS_FOR_PROMPT
     global MIN_REPLY_CHARS, MAX_REPLY_CHARS
     global BOT_NAME, BOT_MENTION_NAMES, IGNORED_KEYWORDS, IGNORE_SELF_DANMAKU
     global _NAME_TRIGGER_RE
+
+    voice_reply_enabled = normalize_voice_reply_enabled(
+        cfg.get("enable_voice_mention_reply", False)
+    )
+    voice_reply_min_gap = normalize_voice_reply_min_gap(
+        cfg.get("voice_reply_min_gap_sec", 15)
+    )
 
     API_KEY_PROFILES = _normalize_api_key_profiles(cfg.get("api_key_profiles", []))
     ACTIVE_API_KEY_PROFILE = str(cfg.get("active_api_key_profile", "")).strip()
@@ -271,6 +310,8 @@ def apply_config(cfg: dict) -> None:
     SEND_MIN_GAP_SEC = _as_int(cfg.get("send_min_gap_sec"), SEND_MIN_GAP_SEC, minimum=0)
     SEND_JITTER_SEC = _as_int(cfg.get("send_jitter_sec"), SEND_JITTER_SEC, minimum=0)
     MAX_BACKOFF_SEC = _as_int(cfg.get("max_backoff_sec"), MAX_BACKOFF_SEC, minimum=0)
+    ENABLE_VOICE_MENTION_REPLY = voice_reply_enabled
+    VOICE_REPLY_MIN_GAP_SEC = voice_reply_min_gap
 
     MEMORY_LIMIT = _as_int(cfg.get("memory_limit"), MEMORY_LIMIT, minimum=1)
     ENABLE_PERSISTENT_CHAT_MEMORY = _as_bool(cfg.get("enable_persistent_chat_memory"), ENABLE_PERSISTENT_CHAT_MEMORY)
@@ -537,11 +578,14 @@ class LiveBot:
         self.backoff_sec = 0
         self.last_sent_text = ""
         self.last_sent_ts = 0.0
+        self.last_successful_send_ts: Optional[float] = None
 
         self.sent_cache: Deque[Tuple[float, str]] = deque(maxlen=80)
         self.sent_cache_set: Set[str] = set()
 
         self.mention_queue: asyncio.Queue = asyncio.Queue(maxsize=30)
+        self.voice_reply_queue: Deque[VoiceReplyRequest] = deque()
+        self._voice_cooldown_notified: Set[int] = set()
         self.reply_lock = asyncio.Lock()
 
         self.system_prompt = (
@@ -683,6 +727,7 @@ class LiveBot:
     def _mark_send_success(self, text: str):
         now = time.time()
         self.last_sent_ts = now
+        self.last_successful_send_ts = now
         self.last_sent_text = text
         self.add_chat_memory(BOT_NAME, text, kind="bot_reply")
         self._gc_sent_cache(now)
@@ -743,6 +788,11 @@ class LiveBot:
                 "role": "system",
                 "content": "弹幕里提到了你的名字：重点回答下面这一条弹幕，但可以用历史聊天里的梗接话。回复要像真人被点名后顺手回一句。"
             })
+        elif mode == "voice_mention":
+            messages.append({
+                "role": "system",
+                "content": "主播通过直播语音点名你。ASR 转写可能有错字或断句；理解完整语境后，用一条简短、自然的直播弹幕回答。"
+            })
         else:
             messages.append({
                 "role": "system",
@@ -784,7 +834,7 @@ class LiveBot:
         return await self.client.chat.completions.create(**request_kwargs)
 
     def _fallback_reply(self, mode: str) -> str:
-        if mode == "mention":
+        if mode in {"mention", "voice_mention"}:
             candidates = [
                 "啊？叫我干嘛，又想让我背锅是吧。",
                 "我在啊，别装了我可都看见了。",
@@ -873,6 +923,20 @@ class LiveBot:
             with contextlib.suppress(asyncio.QueueFull):
                 self.mention_queue.put_nowait((uname, cleaned_msg))
 
+    def put_voice_reply(
+        self, request: VoiceReplyRequest
+    ) -> Literal["queued", "queue_full"]:
+        if len(self.voice_reply_queue) >= 3:
+            return "queue_full"
+        self.voice_reply_queue.append(request)
+        return "queued"
+
+    def clear_voice_replies(self) -> int:
+        cleared = len(self.voice_reply_queue)
+        self.voice_reply_queue.clear()
+        self._voice_cooldown_notified.clear()
+        return cleared
+
     # ---------- 发送弹幕 ----------
 
     def send_danmaku_to_bilibili(self, msg: str, room_id: int) -> bool:
@@ -924,54 +988,119 @@ async def run_blocking(func, *args):
 
 # ======================== AI 循环 ========================
 
+def _build_voice_reply_input(request: VoiceReplyRequest) -> str:
+    header = (
+        "主播通过直播语音点名你。以下是按时间顺序排列的 ASR 转写，\n"
+        "其中可能存在错字或断句问题。结合完整语境理解主播想表达的意思，\n"
+        "像正在直播间观看的真实观众一样，用一条简短弹幕自然回答。"
+    )
+    lines = []
+    for index, text in enumerate(request.texts):
+        label = "触发字幕" if index == 0 else f"后续字幕 {index}"
+        lines.append(f"[{label}] {text}")
+    return (header + ("\n\n" + "\n".join(lines) if lines else ""))[:2000]
+
+
+async def process_reply_round(real_room_id: int, bot: LiveBot) -> bool:
+    if bot.reply_lock.locked():
+        return False
+
+    async with bot.reply_lock:
+        if bot.voice_reply_queue:
+            request = bot.voice_reply_queue[0]
+            request_id = id(request)
+            if time.monotonic() >= request.expires_monotonic:
+                bot.voice_reply_queue.popleft()
+                bot._voice_cooldown_notified.discard(request_id)
+                emit_voice_dialogue("expired", "语音回复任务已过期")
+                return True
+
+            elapsed = (
+                None
+                if bot.last_successful_send_ts is None
+                else time.time() - bot.last_successful_send_ts
+            )
+            if elapsed is not None and elapsed < VOICE_REPLY_MIN_GAP_SEC:
+                if request_id not in bot._voice_cooldown_notified:
+                    remaining_sec = max(1, int(VOICE_REPLY_MIN_GAP_SEC - elapsed + 0.999))
+                    emit_voice_dialogue(
+                        "cooldown",
+                        "语音回复正在等待冷却",
+                        remaining_sec=remaining_sec,
+                    )
+                    bot._voice_cooldown_notified.add(request_id)
+                return False
+
+            bot.voice_reply_queue.popleft()
+            bot._voice_cooldown_notified.discard(request_id)
+            user_input = _build_voice_reply_input(request)
+            memory_text = "\n".join(request.texts)[:2000]
+            bot.add_chat_memory("主播语音", memory_text, kind="voice_trigger")
+            emit_voice_dialogue("processing", "正在根据主播语音生成回复")
+            reply = await bot.think_and_reply(user_input, mode="voice_mention")
+            if not reply:
+                emit_voice_dialogue("failed", "语音回复生成失败")
+                return True
+
+            ok = await run_blocking(
+                bot.send_danmaku_to_bilibili, reply, real_room_id
+            )
+            if ok:
+                bot._mark_send_success(reply)
+                emit_voice_dialogue("sent", "语音回复已发送")
+            else:
+                bot._mark_send_failed()
+                emit_voice_dialogue("failed", "语音回复发送失败")
+            return True
+
+        if not bot._can_send_now():
+            return False
+
+        mode = ""
+        user_input = ""
+        snapshot_counter: Optional[int] = None
+
+        if not bot.mention_queue.empty():
+            try:
+                uname, msg_text = bot.mention_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                uname, msg_text = "", ""
+            if uname and msg_text:
+                mode = "mention"
+                user_input = f"点名弹幕：\n{uname}：{msg_text}"
+
+        if not mode:
+            collected = bot.collect_trigger_msgs()
+            if not collected:
+                return False
+            user_input, snapshot_counter = collected
+            mode = "agg"
+
+        _emit_system(f"[AI] 开始本轮处理：{mode}", "info")
+        reply = await bot.think_and_reply(user_input, mode=mode)
+
+        if reply:
+            ok = await run_blocking(
+                bot.send_danmaku_to_bilibili, reply, real_room_id
+            )
+            if ok:
+                bot._mark_send_success(reply)
+            else:
+                bot._mark_send_failed()
+        else:
+            _emit_system("[AI] 本轮没有可发送回复，结束本轮。", "warning")
+
+        if mode == "agg" and snapshot_counter is not None:
+            bot.mark_common_round_finished(snapshot_counter)
+        _emit_system("[AI] 本轮处理结束。", "info")
+        return True
+
+
 async def ai_loop(real_room_id: int, bot: LiveBot):
     await asyncio.sleep(random.randint(8, 15))
     while True:
         await asyncio.sleep(0.6)
-        if bot.reply_lock.locked():
-            continue
-        if not bot._can_send_now():
-            continue
-        async with bot.reply_lock:
-            if not bot._can_send_now():
-                continue
-            mode = ""
-            user_input = ""
-            snapshot_counter: Optional[int] = None
-
-            # 优先点名
-            if not bot.mention_queue.empty():
-                try:
-                    uname, msg_text = bot.mention_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    uname, msg_text = "", ""
-                if uname and msg_text:
-                    mode = "mention"
-                    user_input = f"点名弹幕：\n{uname}：{msg_text}"
-
-            # 常规聚合
-            if not mode:
-                collected = bot.collect_trigger_msgs()
-                if not collected:
-                    continue
-                user_input, snapshot_counter = collected
-                mode = "agg"
-
-            _emit_system(f"[AI] 开始本轮处理：{mode}", "info")
-            reply = await bot.think_and_reply(user_input, mode=mode)
-
-            if reply:
-                ok = await run_blocking(bot.send_danmaku_to_bilibili, reply, real_room_id)
-                if ok:
-                    bot._mark_send_success(reply)
-                else:
-                    bot._mark_send_failed()
-            else:
-                _emit_system("[AI] 本轮没有可发送回复，结束本轮。", "warning")
-
-            if mode == "agg" and snapshot_counter is not None:
-                bot.mark_common_round_finished(snapshot_counter)
-            _emit_system("[AI] 本轮处理结束。", "info")
+        await process_reply_round(real_room_id, bot)
 
 
 # ======================== 弹幕监听循环 ========================
