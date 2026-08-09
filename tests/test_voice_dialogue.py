@@ -328,6 +328,27 @@ async def test_lifecycle_changes_cancel_collection_and_timers(
     await harness.coordinator.close()
 
 
+async def test_transcript_from_new_generation_cancels_old_collection(
+    short_timeouts,
+):
+    harness = Harness()
+    await harness.start_asr()
+    await harness.coordinator.handle_asr_event(transcript(1, "皮皮酱第一轮"))
+
+    await harness.coordinator.handle_asr_event(
+        transcript(2, "新代次先到的字幕", generation="generation-b")
+    )
+    await asyncio.sleep(0.08)
+
+    assert harness.requests == []
+    assert harness.coordinator._collection is None
+    assert harness.events[-1] == (
+        "cancelled",
+        {"message": "语音对话收集已取消", "reason": "session_changed"},
+    )
+    await harness.coordinator.close()
+
+
 async def test_trigger_during_collection_stays_in_same_request(short_timeouts):
     harness = Harness()
     await harness.start_asr()

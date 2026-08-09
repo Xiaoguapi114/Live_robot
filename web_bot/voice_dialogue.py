@@ -91,6 +91,17 @@ class VoiceDialogueCoordinator:
         generation = data.get("session_generation")
         identifier = data.get("id")
         text = data.get("text")
+        if (
+            isinstance(generation, str)
+            and self._asr_generation is not None
+            and generation != self._asr_generation
+        ):
+            self._asr_state = "starting"
+            self._asr_generation = generation
+            self._asr_real_room_id = None
+            self._reset_seen_generation(generation)
+            await self._cancel_collection("session_changed")
+            return
         if not (
             isinstance(generation, str)
             and generation == self._asr_generation

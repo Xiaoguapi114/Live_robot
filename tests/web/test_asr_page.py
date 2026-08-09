@@ -25,7 +25,9 @@ _APP_STATE_FIELDS = (
     "asr_recent_events",
     "asr_session_generation",
     "asr_lifecycle_state",
+    "asr_real_room_id",
     "bot_running",
+    "bot_stopping",
     "bot_tasks",
     "bot_instance",
     "bot_room_id",
@@ -260,7 +262,9 @@ def fake_asr_manager(monkeypatch):
     )
     monkeypatch.setattr(app_module.app.state, "asr_session_generation", None)
     monkeypatch.setattr(app_module.app.state, "asr_lifecycle_state", "stopped")
+    monkeypatch.setattr(app_module.app.state, "asr_real_room_id", None)
     monkeypatch.setattr(app_module.app.state, "bot_running", False)
+    monkeypatch.setattr(app_module.app.state, "bot_stopping", False)
     monkeypatch.setattr(app_module.app.state, "bot_tasks", [])
     monkeypatch.setattr(app_module.app.state, "bot_instance", None)
     monkeypatch.setattr(app_module.app.state, "bot_room_id", None)

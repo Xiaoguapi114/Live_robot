@@ -199,6 +199,46 @@ async def _handle_asr_event(event: dict) -> None:
     event_type = public_event["type"]
     data = public_event["data"]
     generation = data.get("session_generation")
+    previous_generation = app.state.asr_session_generation
+    previous_real_room_id = app.state.asr_real_room_id
+    invalidates_pending_voice = (
+        generation is not None and generation != previous_generation
+    )
+    if event_type == "asr_status":
+        state = data["state"]
+        reported_real_room_id = data.get("real_room_id")
+        retain_reconnecting_room = (
+            state == "reconnecting"
+            and generation == previous_generation
+            and reported_real_room_id is None
+            and type(previous_real_room_id) is int
+        )
+        effective_real_room_id = (
+            previous_real_room_id
+            if retain_reconnecting_room
+            else reported_real_room_id
+        )
+        if (
+            state not in {"running", "reconnecting"}
+            or type(effective_real_room_id) is not int
+            or (
+                type(previous_real_room_id) is int
+                and effective_real_room_id != previous_real_room_id
+            )
+        ):
+            invalidates_pending_voice = True
+        app.state.asr_real_room_id = effective_real_room_id
+    elif invalidates_pending_voice:
+        app.state.asr_real_room_id = None
+
+    if invalidates_pending_voice:
+        bot = app.state.bot_instance
+        if bot is not None:
+            try:
+                bot.clear_voice_replies()
+            except Exception:
+                pass
+
     outgoing = []
     if generation is not None and generation != app.state.asr_session_generation:
         app.state.asr_session_generation = generation
@@ -335,14 +375,16 @@ app.state.asr_ws_clients = []
 app.state.asr_recent_events = deque(maxlen=ASR_RECENT_EVENT_LIMIT)
 app.state.asr_session_generation = None
 app.state.asr_lifecycle_state = "stopped"
+app.state.asr_real_room_id = None
 app.state.asr_manager = AsrManager(_handle_asr_event)
+app.state.bot_stopping = False
 
 
 def _voice_dialogue_runtime() -> VoiceDialogueRuntime:
     return VoiceDialogueRuntime(
         enabled=bot_engine.ENABLE_VOICE_MENTION_REPLY,
         trigger_names=tuple(bot_engine.BOT_MENTION_NAMES),
-        bot_running=app.state.bot_running,
+        bot_running=app.state.bot_running and not app.state.bot_stopping,
         bot_real_room_id=app.state.bot_real_room_id,
     )
 
@@ -350,10 +392,15 @@ def _voice_dialogue_runtime() -> VoiceDialogueRuntime:
 def _submit_voice_reply(request: VoiceReplyRequest) -> str:
     bot = app.state.bot_instance
     if not (
-        app.state.bot_running
+        bot_engine.ENABLE_VOICE_MENTION_REPLY
+        and app.state.bot_running
+        and not app.state.bot_stopping
         and isinstance(bot, bot_engine.LiveBot)
         and app.state.bot_real_room_id == request.room_id
         and bot.room_id == request.room_id
+        and app.state.asr_lifecycle_state in {"running", "reconnecting"}
+        and app.state.asr_session_generation == request.session_generation
+        and app.state.asr_real_room_id == request.room_id
     ):
         return "unavailable"
     return bot.put_voice_reply(request)
@@ -937,7 +984,7 @@ async def ws_asr(ws: WebSocket):
 @app.post("/api/bot/start")
 async def start_bot():
     """启动机器人。"""
-    if app.state.bot_running:
+    if app.state.bot_running or app.state.bot_stopping:
         return {"ok": False, "error": "机器人已在运行中"}
 
     try:
@@ -967,6 +1014,7 @@ async def start_bot():
         task2 = asyncio.create_task(bot_engine.ai_loop(real_room_id, bot))
         app.state.bot_tasks = [task1, task2]
         app.state.bot_running = True
+        app.state.bot_stopping = False
 
         # 启动广播任务
         asyncio.create_task(_broadcast_loop())
@@ -979,6 +1027,7 @@ async def start_bot():
         }
     except Exception as e:
         app.state.bot_running = False
+        app.state.bot_stopping = False
         app.state.bot_tasks = []
         app.state.bot_instance = None
         app.state.bot_room_id = None
@@ -990,9 +1039,12 @@ async def start_bot():
 @app.post("/api/bot/stop")
 async def stop_bot():
     """停止机器人。"""
+    if app.state.bot_stopping:
+        return {"ok": False, "error": "机器人正在停止"}
     if not app.state.bot_running:
         return {"ok": False, "error": "机器人未在运行"}
 
+    app.state.bot_stopping = True
     cleanup_error = None
     try:
         for task in app.state.bot_tasks:
@@ -1020,6 +1072,7 @@ async def stop_bot():
     app.state.bot_room_id = None
     app.state.bot_real_room_id = None
     app.state.bot_running = False
+    app.state.bot_stopping = False
     try:
         bot_engine.set_output_queue(None)
     except Exception as exc:

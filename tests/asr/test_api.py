@@ -16,7 +16,9 @@ _APP_STATE_FIELDS = (
     "asr_recent_events",
     "asr_session_generation",
     "asr_lifecycle_state",
+    "asr_real_room_id",
     "bot_running",
+    "bot_stopping",
     "bot_tasks",
     "bot_instance",
     "bot_room_id",
@@ -176,7 +178,9 @@ def fake_asr_manager(monkeypatch, fake_voice_dialogue_coordinator):
     )
     monkeypatch.setattr(app_module.app.state, "asr_session_generation", None)
     monkeypatch.setattr(app_module.app.state, "asr_lifecycle_state", "stopped")
+    monkeypatch.setattr(app_module.app.state, "asr_real_room_id", None)
     monkeypatch.setattr(app_module.app.state, "bot_running", False)
+    monkeypatch.setattr(app_module.app.state, "bot_stopping", False)
     monkeypatch.setattr(app_module.app.state, "bot_tasks", [])
     monkeypatch.setattr(app_module.app.state, "bot_instance", None)
     monkeypatch.setattr(app_module.app.state, "bot_room_id", None)
@@ -966,6 +970,46 @@ def test_coordinator_failure_does_not_block_sanitized_asr_broadcast_or_log_secre
     assert secret not in captured.err
 
 
+def test_voice_queue_clear_failure_does_not_block_asr_invalidation_or_broadcast(
+    fake_asr_manager, fake_voice_dialogue_coordinator
+):
+    generation = "clear-failure-generation"
+    app_module.app.state.asr_session_generation = generation
+    app_module.app.state.asr_lifecycle_state = "running"
+    app_module.app.state.asr_real_room_id = 456
+    queued_client = app_module._AsrWsClient(object())
+    app_module.app.state.asr_ws_clients.append(queued_client)
+
+    class FailingClearBot:
+        def clear_voice_replies(self):
+            raise RuntimeError("clear failed with secret body")
+
+    app_module.app.state.bot_instance = FailingClearBot()
+
+    asyncio.run(
+        app_module._handle_asr_event(
+            {
+                "type": "status",
+                "data": {
+                    "running": False,
+                    "state": "stopped",
+                    "room_id": 456,
+                    "real_room_id": None,
+                    "model": "turbo",
+                    "language": "zh",
+                    "last_error": None,
+                    "session_generation": generation,
+                },
+            }
+        )
+    )
+
+    assert fake_voice_dialogue_coordinator.events[-1]["data"]["state"] == "stopped"
+    assert queued_client.queue.get_nowait()["data"]["state"] == "stopped"
+    assert app_module.app.state.asr_lifecycle_state == "stopped"
+    assert app_module.app.state.asr_real_room_id is None
+
+
 def test_successful_config_save_notifies_coordinator_after_apply(
     client, monkeypatch, fake_voice_dialogue_coordinator
 ):
@@ -1131,7 +1175,7 @@ def test_bot_stop_attempts_all_cleanup_and_releases_state_after_hook_failures(
 
 
 def test_voice_reply_submission_requires_current_running_bot_and_exact_room(
-    fake_asr_manager
+    fake_asr_manager, monkeypatch
 ):
     request = VoiceReplyRequest(456, "g1", (1,), ("皮皮酱",), 1.0, 31.0)
     bot = object.__new__(app_module.bot_engine.LiveBot)
@@ -1140,11 +1184,23 @@ def test_voice_reply_submission_requires_current_running_bot_and_exact_room(
     bot.put_voice_reply = lambda value: recorded.append(value) or "queued"
     app_module.app.state.bot_instance = bot
     app_module.app.state.bot_real_room_id = 456
+    app_module.app.state.asr_lifecycle_state = "running"
+    app_module.app.state.asr_session_generation = "g1"
+    app_module.app.state.asr_real_room_id = 456
+    monkeypatch.setattr(app_module.bot_engine, "ENABLE_VOICE_MENTION_REPLY", True)
 
     assert app_module._submit_voice_reply(request) == "unavailable"
     app_module.app.state.bot_running = True
     assert app_module._submit_voice_reply(request) == "queued"
     assert recorded == [request]
+
+    app_module.app.state.bot_stopping = True
+    assert app_module._submit_voice_reply(request) == "unavailable"
+    app_module.app.state.bot_stopping = False
+
+    app_module.app.state.asr_session_generation = "g2"
+    assert app_module._submit_voice_reply(request) == "unavailable"
+    app_module.app.state.asr_session_generation = "g1"
 
     app_module.app.state.bot_real_room_id = 789
     assert app_module._submit_voice_reply(request) == "unavailable"
