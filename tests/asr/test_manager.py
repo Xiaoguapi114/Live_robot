@@ -9,7 +9,8 @@ import pytest
 
 from web_bot.asr import manager as manager_module
 from web_bot.asr.manager import AsrManager
-from web_bot.asr.protocol import make_message
+from web_bot.asr.options import AsrOptionError
+from web_bot.asr.protocol import decode_message, make_message
 
 
 FAKE_WORKER = Path(__file__).resolve().parents[1] / "helpers" / "fake_asr_worker.py"
@@ -118,7 +119,12 @@ async def test_manager_start_receives_events_and_stop_is_complete():
     started = await manager.start(123456, "SESSDATA=fixture")
     child = manager._process
 
-    assert started == {"ok": True, "state": "starting", "room_id": 123456}
+    assert started == {
+        "ok": True,
+        "state": "starting",
+        "room_id": 123456,
+        "language": "zh",
+    }
     await wait_for_state(manager, "running")
     await wait_for(lambda: any(event["type"] == "transcript" for event in events))
 
@@ -133,12 +139,80 @@ async def test_manager_start_receives_events_and_stop_is_complete():
         "room_id": 123456,
         "real_room_id": None,
         "model": "turbo",
+        "language": "zh",
         "last_error": None,
         "session_generation": snapshot["session_generation"],
     }
     assert isinstance(snapshot["session_generation"], str)
     assert len(snapshot["session_generation"]) == 32
     assert child is not None and child.returncode == 0
+
+
+@pytest.mark.asyncio
+async def test_start_transports_language_and_prompt_without_exposing_prompt(monkeypatch):
+    FakeController.instances.clear()
+    monkeypatch.setattr(manager_module, "ProcessTreeController", FakeController)
+    events = []
+
+    async def sink(event):
+        events.append(event)
+
+    manager = AsrManager(sink, worker_argv=["fake-worker"])
+    started = await manager.start(
+        123456,
+        "SESSDATA=fixture",
+        language="ja",
+        initial_prompt="主播名：测试",
+    )
+    controller = FakeController.instances[0]
+
+    child_start = decode_message(controller.process.stdin.writes[0])
+    assert child_start["data"] == {
+        "room_id": 123456,
+        "cookie": "SESSDATA=fixture",
+        "language": "ja",
+        "initial_prompt": "主播名：测试",
+    }
+    assert started == {
+        "ok": True,
+        "state": "starting",
+        "room_id": 123456,
+        "language": "ja",
+    }
+    await wait_for(lambda: any(event["type"] == "status" for event in events))
+    snapshots = [manager.snapshot()] + [
+        event["data"] for event in events if event["type"] == "status"
+    ]
+    assert all(snapshot["language"] == "ja" for snapshot in snapshots)
+    assert "主播名：测试" not in repr(snapshots)
+    assert "SESSDATA=fixture" not in repr(snapshots)
+    assert not hasattr(manager, "_initial_prompt")
+
+    await manager.stop()
+
+
+@pytest.mark.parametrize(
+    ("language", "initial_prompt", "error_code"),
+    [
+        ("fr", "", "invalid_language"),
+        (None, "", "invalid_language"),
+        ("ja", None, "invalid_initial_prompt"),
+        ("ja", "x" * 501, "invalid_initial_prompt"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_start_rejects_invalid_options_before_constructing_controller(
+    monkeypatch, language, initial_prompt, error_code
+):
+    FakeController.instances.clear()
+    monkeypatch.setattr(manager_module, "ProcessTreeController", FakeController)
+    manager = AsrManager(lambda event: asyncio.sleep(0), worker_argv=["fake-worker"])
+
+    with pytest.raises(AsrOptionError) as raised:
+        await manager.start(123456, language=language, initial_prompt=initial_prompt)
+
+    assert raised.value.code == error_code
+    assert FakeController.instances == []
 
 
 @pytest.mark.asyncio
@@ -153,6 +227,7 @@ async def test_duplicate_start_returns_clear_error_without_replacing_worker():
         "ok": False,
         "state": manager.snapshot()["state"],
         "room_id": 123456,
+        "language": "zh",
         "error": "already_running",
     }
     assert manager._process is first_child
@@ -240,6 +315,7 @@ async def test_rapid_error_then_stop_delivers_point_in_time_status_snapshots():
             "room_id",
             "real_room_id",
             "model",
+            "language",
             "last_error",
             "session_generation",
         }
@@ -686,6 +762,7 @@ def test_snapshot_has_fixed_non_secret_shape():
         "room_id",
         "real_room_id",
         "model",
+        "language",
         "last_error",
         "session_generation",
     }

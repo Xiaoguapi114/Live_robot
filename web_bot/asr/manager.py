@@ -12,6 +12,7 @@ from typing import Awaitable, Callable, Sequence
 from uuid import uuid4
 
 from .process_control import ProcessTreeController
+from .options import normalize_asr_language, normalize_initial_prompt
 from .protocol import (
     MAX_LINE_BYTES,
     ProtocolError,
@@ -79,6 +80,7 @@ class AsrManager:
         self._room_id: int | None = None
         self._real_room_id: int | None = None
         self._model = "turbo"
+        self._language = "zh"
         self._last_error: dict | None = None
         self._session_generation: str | None = None
 
@@ -104,13 +106,22 @@ class AsrManager:
             "room_id": self._room_id,
             "real_room_id": self._real_room_id,
             "model": self._model,
+            "language": self._language,
             "last_error": copy.deepcopy(self._last_error),
             "session_generation": self._session_generation,
         }
 
-    async def start(self, room_id: int, cookie: str = "") -> dict:
+    async def start(
+        self,
+        room_id: int,
+        cookie: str = "",
+        language: str = "zh",
+        initial_prompt: str = "",
+    ) -> dict:
         if isinstance(room_id, bool) or not isinstance(room_id, int) or room_id <= 0:
             raise ValueError("room_id must be a positive integer")
+        language = normalize_asr_language(language)
+        initial_prompt = normalize_initial_prompt(initial_prompt)
 
         async with self._lifecycle_lock:
             if self._startup_controller is not None:
@@ -125,6 +136,7 @@ class AsrManager:
                     "ok": False,
                     "state": self._state,
                     "room_id": self._room_id,
+                    "language": self._language,
                     "error": "already_running",
                 }
             if active is not None:
@@ -165,6 +177,7 @@ class AsrManager:
             self._state = "starting"
             self._room_id = room_id
             self._real_room_id = None
+            self._language = language
             self._last_error = None
             self._session_generation = session.public_generation
 
@@ -185,7 +198,15 @@ class AsrManager:
             try:
                 process.stdin.write(
                     encode_message(
-                        make_message("start", {"room_id": room_id, "cookie": cookie})
+                        make_message(
+                            "start",
+                            {
+                                "room_id": room_id,
+                                "cookie": cookie,
+                                "language": language,
+                                "initial_prompt": initial_prompt,
+                            },
+                        )
                     )
                 )
                 await process.stdin.drain()
@@ -199,7 +220,12 @@ class AsrManager:
                     await self._finish_session(session)
                 raise
 
-            return {"ok": True, "state": "starting", "room_id": room_id}
+            return {
+                "ok": True,
+                "state": "starting",
+                "room_id": room_id,
+                "language": language,
+            }
 
     async def stop(self, reason: str = "user_requested") -> dict:
         async with self._lifecycle_lock:

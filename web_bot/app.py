@@ -25,6 +25,12 @@ from fastapi.templating import Jinja2Templates
 
 from . import bot as bot_engine
 from .asr.manager import AsrManager
+from .asr.options import (
+    ALLOWED_ASR_LANGUAGES,
+    AsrOptionError,
+    normalize_asr_language,
+    normalize_initial_prompt,
+)
 from .asr.protocol import redact_sensitive
 
 
@@ -98,6 +104,7 @@ def _sanitize_asr_status(snapshot: object) -> dict:
         snapshot = {}
     room_id = snapshot.get("room_id")
     real_room_id = snapshot.get("real_room_id")
+    language = snapshot.get("language")
     return {
         "ok": True,
         "running": snapshot.get("running") is True,
@@ -109,6 +116,11 @@ def _sanitize_asr_status(snapshot: object) -> dict:
             else None
         ),
         "model": _safe_text(snapshot.get("model"), 100) or "turbo",
+        "language": (
+            language
+            if isinstance(language, str) and language in ALLOWED_ASR_LANGUAGES
+            else "zh"
+        ),
         "last_error": _safe_last_error(snapshot.get("last_error")),
         "session_generation": _safe_session_generation(
             snapshot.get("session_generation")
@@ -730,11 +742,23 @@ async def start_asr(request: Request, req: dict):
         room_id = _normalize_asr_room_id(candidate)
     except ValueError:
         return _asr_error(400, "invalid_room_id", "直播间号无效")
+    try:
+        language = normalize_asr_language(req.get("language", "zh"))
+        initial_prompt = normalize_initial_prompt(req.get("initial_prompt", ""))
+    except AsrOptionError as error:
+        message = (
+            "语音识别语言无效"
+            if error.code == "invalid_language"
+            else "语音识别提示词无效"
+        )
+        return _asr_error(400, error.code, message)
 
     configured_cookie = config.get("cookie_raw", bot_engine.COOKIE_RAW)
     cookie = configured_cookie if isinstance(configured_cookie, str) else ""
     try:
-        result = await app.state.asr_manager.start(room_id, cookie)
+        result = await app.state.asr_manager.start(
+            room_id, cookie, language, initial_prompt
+        )
     except ValueError:
         return _asr_error(400, "invalid_room_id", "直播间号无效")
     except Exception:
@@ -743,8 +767,9 @@ async def start_asr(request: Request, req: dict):
     if result.get("ok") is True:
         return {
             "ok": True,
-            "state": _safe_text(result.get("state"), 100) or "starting",
+            "state": "starting",
             "room_id": room_id,
+            "language": language,
         }
 
     error = result.get("error")

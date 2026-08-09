@@ -16,6 +16,7 @@ class FakeAsrManager:
         self.room_id = None
         self.real_room_id = None
         self.model = "turbo"
+        self.language = "zh"
         self.last_error = None
         self.session_generation = None
         self.generation_number = 0
@@ -32,6 +33,7 @@ class FakeAsrManager:
             "room_id": self.room_id,
             "real_room_id": self.real_room_id,
             "model": self.model,
+            "language": self.language,
             "last_error": self.last_error,
             "session_generation": self.session_generation,
         }
@@ -45,7 +47,7 @@ class FakeAsrManager:
             {"version": 1, "type": "status", "data": self.snapshot()}
         )
 
-    async def start(self, room_id, cookie=""):
+    async def start(self, room_id, cookie="", language="zh", initial_prompt=""):
         if self.state != "stopped":
             return {
                 "ok": False,
@@ -53,16 +55,22 @@ class FakeAsrManager:
                 "room_id": self.room_id,
                 "error": "already_running",
             }
-        self.started_with = (room_id, cookie)
+        self.started_with = (room_id, cookie, language, initial_prompt)
         self.room_id = room_id
         self.real_room_id = None
+        self.language = language
         self.last_error = None
         self._new_generation()
         self.state = "starting"
         await self.publish_status()
         if self.publish_on_start:
             await self.publish_transcript(1, "published during start")
-        return {"ok": True, "state": "starting", "room_id": room_id}
+        return {
+            "ok": True,
+            "state": "starting",
+            "room_id": room_id,
+            "language": language,
+        }
 
     async def stop(self, reason="user_requested"):
         self.stop_reasons.append(reason)
@@ -127,15 +135,92 @@ def test_asr_start_uses_room_id_without_deepseek_validation(client, fake_asr_man
     response = client.post("/api/asr/start", json={"room_id": 123456})
 
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "state": "starting", "room_id": 123456}
-    assert fake_asr_manager.started_with == (123456, "configured-cookie")
+    assert response.json() == {
+        "ok": True,
+        "state": "starting",
+        "room_id": 123456,
+        "language": "zh",
+    }
+    assert fake_asr_manager.started_with == (123456, "configured-cookie", "zh", "")
 
 
 def test_asr_start_uses_normalized_config_room_when_omitted(client, fake_asr_manager):
     response = client.post("/api/asr/start", json={})
 
-    assert response.json() == {"ok": True, "state": "starting", "room_id": 654321}
-    assert fake_asr_manager.started_with == (654321, "configured-cookie")
+    assert response.json() == {
+        "ok": True,
+        "state": "starting",
+        "room_id": 654321,
+        "language": "zh",
+    }
+    assert fake_asr_manager.started_with == (654321, "configured-cookie", "zh", "")
+
+
+@pytest.mark.parametrize("language", ["zh", "ja", "en", "auto"])
+def test_asr_start_passes_each_supported_language_to_manager(
+    client, fake_asr_manager, language
+):
+    response = client.post(
+        "/api/asr/start", json={"room_id": 123456, "language": language}
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": True,
+        "state": "starting",
+        "room_id": 123456,
+        "language": language,
+    }
+    assert fake_asr_manager.started_with == (
+        123456,
+        "configured-cookie",
+        language,
+        "",
+    )
+
+
+def test_asr_start_trims_a_500_character_initial_prompt(client, fake_asr_manager):
+    prompt = "x" * 500
+    response = client.post(
+        "/api/asr/start",
+        json={"room_id": 123456, "initial_prompt": f"  {prompt}  "},
+    )
+
+    assert response.status_code == 200
+    assert fake_asr_manager.started_with == (
+        123456,
+        "configured-cookie",
+        "zh",
+        prompt,
+    )
+    assert prompt not in response.text
+
+
+@pytest.mark.parametrize("language", ["fr", "ZH", None, True, False, 1, 1.5])
+def test_asr_start_rejects_invalid_language_without_calling_manager(
+    client, fake_asr_manager, language
+):
+    response = client.post(
+        "/api/asr/start", json={"room_id": 123456, "language": language}
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_language"
+    assert fake_asr_manager.started_with is None
+
+
+@pytest.mark.parametrize("initial_prompt", [None, True, 1, ["not", "text"], "x" * 501])
+def test_asr_start_rejects_invalid_initial_prompt_without_calling_manager(
+    client, fake_asr_manager, initial_prompt
+):
+    response = client.post(
+        "/api/asr/start",
+        json={"room_id": 123456, "initial_prompt": initial_prompt},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_initial_prompt"
+    assert fake_asr_manager.started_with is None
 
 
 @pytest.mark.parametrize(
@@ -164,7 +249,12 @@ def test_asr_start_accepts_bilibili_url_and_does_not_return_cookie(
     )
 
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "state": "starting", "room_id": 123456}
+    assert response.json() == {
+        "ok": True,
+        "state": "starting",
+        "room_id": 123456,
+        "language": "zh",
+    }
     assert "configured-cookie" not in response.text
 
 
@@ -183,7 +273,7 @@ def test_asr_duplicate_start_maps_manager_error_without_starting_again(
         "error": "already_running",
         "message": "语音识别已在运行中",
     }
-    assert fake_asr_manager.started_with == (123456, "configured-cookie")
+    assert fake_asr_manager.started_with == (123456, "configured-cookie", "zh", "")
 
 
 @pytest.mark.parametrize("path", ["/api/asr/start", "/api/asr/stop"])
@@ -253,9 +343,44 @@ def test_asr_status_is_independent_from_bot_state(client, fake_asr_manager):
         "room_id": 123456,
         "real_room_id": 654321,
         "model": "turbo",
+        "language": "zh",
         "last_error": None,
         "session_generation": "fixture-generation-1",
     }
+
+
+def test_asr_public_status_exposes_language_but_never_initial_prompt(
+    client, fake_asr_manager
+):
+    prompt = "主播名：保密测试"
+    start = client.post(
+        "/api/asr/start",
+        json={"room_id": 123456, "language": "ja", "initial_prompt": prompt},
+    )
+
+    assert start.json() == {
+        "ok": True,
+        "state": "starting",
+        "room_id": 123456,
+        "language": "ja",
+    }
+    status = client.get("/api/asr/status")
+    assert status.json()["language"] == "ja"
+    assert prompt not in status.text
+    with client.websocket_connect("ws://127.0.0.1/ws/asr") as websocket:
+        event = websocket.receive_json()
+    assert event["type"] == "asr_status"
+    assert event["data"]["language"] == "ja"
+    assert prompt not in repr(event)
+
+
+def test_asr_status_sanitizes_hostile_language_to_zh(client, fake_asr_manager):
+    fake_asr_manager.language = "fr"
+
+    response = client.get("/api/asr/status")
+
+    assert response.status_code == 200
+    assert response.json()["language"] == "zh"
 
 
 def test_asr_status_redacts_credentials_and_temporary_urls(client, fake_asr_manager):

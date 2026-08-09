@@ -49,7 +49,9 @@ class FakeAsrManager:
             {"version": 1, "type": "status", "data": self.snapshot()}
         )
 
-    async def start(self, room_id, _cookie=""):
+    async def start(
+        self, room_id, _cookie="", language="zh", initial_prompt=""
+    ):
         self.loop = asyncio.get_running_loop()
         self.started_with = room_id
         self.room_id = room_id
