@@ -5,3 +5,4 @@ test-results/
 playwright-report/
 .superpowers/
 .worktrees/
+.claude/settings.local.json

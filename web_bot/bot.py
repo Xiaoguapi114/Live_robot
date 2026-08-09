@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Bilibili 直播间 AI 聊天机器人引擎 — Web 版
-从 Live_robot_deepseek_v4_pro_room_memory_py38.py 抽取核心逻辑，
-增加 output_queue 用于 WebSocket 实时推送。
+通过 output_queue 向 WebSocket 实时推送运行事件。
 """
 
 import asyncio
