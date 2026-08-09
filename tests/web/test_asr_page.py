@@ -1,10 +1,13 @@
 import asyncio
 from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass
 import re
 import socket
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 import uvicorn
@@ -34,6 +37,43 @@ _INITIAL_APP_STATE = {
     name: getattr(app_module.app.state, name) for name in _APP_STATE_FIELDS
 }
 _INITIAL_BOT_OUTPUT_QUEUE = app_module.bot_engine._output_queue
+
+
+@dataclass
+class _LocalBrowserSession:
+    browser: object
+    context: object
+    blocked_external_urls: list[str]
+
+
+@contextmanager
+def _local_browser_session(playwright, *, viewport=None):
+    browser = playwright.chromium.launch()
+    context_options = {} if viewport is None else {"viewport": viewport}
+    context = browser.new_context(**context_options)
+    blocked_external_urls = []
+
+    def route_local_requests_only(route):
+        url = route.request.url
+        parsed = urlsplit(url)
+        if parsed.scheme in {"http", "https"} and parsed.hostname not in {
+            "127.0.0.1",
+            "localhost",
+        }:
+            blocked_external_urls.append(url)
+            route.fulfill(status=200, content_type="application/javascript", body="")
+            return
+        route.continue_()
+
+    context.route("**/*", route_local_requests_only)
+    session = _LocalBrowserSession(browser, context, blocked_external_urls)
+    try:
+        yield session
+    finally:
+        try:
+            context.close()
+        finally:
+            browser.close()
 
 
 class NoopVoiceDialogueCoordinator:
@@ -230,6 +270,7 @@ def fake_asr_manager(monkeypatch):
     monkeypatch.setattr(app_module.bot_engine, "ENABLE_VOICE_MENTION_REPLY", False)
     monkeypatch.setattr(app_module.bot_engine, "VOICE_REPLY_MIN_GAP_SEC", 15)
     monkeypatch.setattr(app_module.bot_engine, "get_config_dict", lambda: dict(config))
+    monkeypatch.setattr(app_module, "ANIME_REMOTE_PROVIDERS", ())
 
     def save_config(value):
         config.clear()
@@ -266,7 +307,13 @@ def live_server(fake_asr_manager):
     listener.listen()
     port = listener.getsockname()[1]
     server = uvicorn.Server(
-        uvicorn.Config(app_module.app, host="127.0.0.1", port=port, log_level="warning")
+        uvicorn.Config(
+            app_module.app,
+            host="127.0.0.1",
+            port=port,
+            log_level="warning",
+            timeout_graceful_shutdown=1,
+        )
     )
     thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
     thread.start()
@@ -332,10 +379,9 @@ def test_basic_settings_expose_voice_dialogue_defaults(client):
 
 def test_voice_dialogue_config_checkbox_and_gap_round_trip(live_server):
     base_url, fake = live_server
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        page = browser.new_page()
-        page.goto(base_url)
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
         page.get_by_role("button", name="基本配置").click()
         enabled = page.locator("#cfg-enable_voice_mention_reply")
         min_gap = page.locator("#cfg-voice_reply_min_gap_sec")
@@ -356,7 +402,6 @@ def test_voice_dialogue_config_checkbox_and_gap_round_trip(live_server):
         page.locator("#page-basic").get_by_role("button", name="加载配置").click()
         expect(enabled).to_be_checked()
         expect(min_gap).to_have_value("37")
-        browser.close()
 
 
 def test_voice_dialogue_monitor_stages_are_safe_distinct_and_bounded(live_server):
@@ -376,10 +421,9 @@ def test_voice_dialogue_monitor_stages_are_safe_distinct_and_bounded(live_server
     )
     xss = '<img id="voice-xss" src=x onerror="window.__voiceXss=true">'
     sent_ignored = f"sent-secret-body {xss}"
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        page = browser.new_page()
-        page.goto(base_url)
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
         page.evaluate("window.__voiceXss = false")
         page.evaluate(
             """
@@ -447,7 +491,6 @@ def test_voice_dialogue_monitor_stages_are_safe_distinct_and_bounded(live_server
         expect(page.locator("#log-container .log-line")).to_have_count(500)
         expect(page.locator("#log-container")).not_to_contain_text("bounded-0")
         expect(page.locator("#log-container")).to_contain_text("bounded-504")
-        browser.close()
 
 
 def test_asr_javascript_stays_isolated_and_uses_safe_subtitle_nodes():
@@ -470,21 +513,20 @@ def test_asr_javascript_stays_isolated_and_uses_safe_subtitle_nodes():
 
 def test_asr_nav_keeps_an_accessible_name_when_collapsed(live_server):
     base_url, _fake = live_server
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        page = browser.new_page(viewport={"width": 900, "height": 700})
-        page.goto(base_url)
+    with sync_playwright() as playwright, _local_browser_session(
+        playwright, viewport={"width": 900, "height": 700}
+    ) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
 
         expect(page.get_by_role("button", name="语音字幕")).to_be_visible()
-        browser.close()
 
 
 def test_asr_subtitle_page_controls_stream_bound_and_xss_safe(live_server):
     base_url, fake = live_server
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        page = browser.new_page()
-        page.goto(base_url)
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
         page.get_by_role("button", name="语音字幕").click()
         page.locator("#asr-room").fill("123456")
         page.locator("#asr-language").select_option("ja")
@@ -540,7 +582,6 @@ def test_asr_subtitle_page_controls_stream_bound_and_xss_safe(live_server):
         assert fake.started_with == (123456, "configured-cookie", "ja", prompt_xss)
         expect(page.locator("#asr-prompt-xss")).to_have_count(0)
         assert page.evaluate("window.__asrPromptXss") is False
-        browser.close()
 
 
 def test_asr_page_renders_every_lifecycle_state_and_terminal_error(live_server):
@@ -550,10 +591,9 @@ def test_asr_page_renders_every_lifecycle_state_and_terminal_error(live_server):
         "message": "未检测到可用 NVIDIA CUDA 环境",
         "retryable": False,
     }
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        page = browser.new_page()
-        page.goto(base_url)
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
         page.get_by_role("button", name="语音字幕").click()
         page.locator("#asr-room").fill("123456")
         page.get_by_role("button", name="启动监听").click()
@@ -586,21 +626,22 @@ def test_asr_page_renders_every_lifecycle_state_and_terminal_error(live_server):
         expect(page.locator("#btn-asr-start")).to_be_visible()
         for selector in ("#asr-room", "#asr-language", "#asr-initial-prompt"):
             expect(page.locator(selector)).to_be_enabled()
-        browser.close()
 
 
 def test_two_open_pages_accept_reused_transcript_id_after_generation_reset(live_server):
     base_url, fake = live_server
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        first = browser.new_page()
-        second = browser.new_page()
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        first = session.context.new_page()
+        second = session.context.new_page()
         for page in (first, second):
-            page.goto(base_url)
+            page.goto(base_url, wait_until="domcontentloaded")
             page.get_by_role("button", name="语音字幕").click()
 
         first.locator("#asr-room").fill("123456")
-        first.get_by_role("button", name="启动监听").click()
+        with first.expect_response("**/api/asr/start", timeout=5000) as first_start:
+            first.get_by_role("button", name="启动监听").click()
+        assert first_start.value.ok
+        expect(first.locator("#asr-status")).to_have_text("启动中...")
         fake.set_state_on_server("running")
         fake.publish_transcript_to_server(1, "first generation subtitle")
         for page in (first, second):
@@ -610,7 +651,9 @@ def test_two_open_pages_accept_reused_transcript_id_after_generation_reset(live_
             )
 
         fake.set_state_on_server("stopped")
-        first.get_by_role("button", name="启动监听").click()
+        with first.expect_response("**/api/asr/start", timeout=5000) as second_start:
+            first.get_by_role("button", name="启动监听").click()
+        assert second_start.value.ok
         fake.set_state_on_server("running")
         fake.publish_transcript_to_server(1, "second generation subtitle")
 
@@ -622,15 +665,13 @@ def test_two_open_pages_accept_reused_transcript_id_after_generation_reset(live_
             expect(page.locator("#subtitle-container")).not_to_contain_text(
                 "first generation subtitle"
             )
-        browser.close()
 
 
 def test_asr_websocket_short_status_flaps_advance_through_capped_backoff(live_server):
     base_url, fake = live_server
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        page = browser.new_page()
-        page.goto(base_url)
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
         page.evaluate(
             """
             () => {
@@ -682,15 +723,13 @@ def test_asr_websocket_short_status_flaps_advance_through_capped_backoff(live_se
             assert page.evaluate("window.__asrScheduledDelays.at(-1)") == expected_delay
 
         assert page.evaluate("window.__asrScheduledDelays") == expected_delays
-        browser.close()
 
 
 def test_asr_websocket_resets_backoff_only_after_stable_open_interval(live_server):
     base_url, _fake = live_server
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        page = browser.new_page()
-        page.goto(base_url)
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
         page.evaluate(
             """
             () => {
@@ -719,15 +758,13 @@ def test_asr_websocket_resets_backoff_only_after_stable_open_interval(live_serve
         assert page.evaluate("asrReconnectAttempt") == 4
         page.wait_for_function("window.__asrStableTimerScheduled", timeout=2000)
         page.wait_for_function("asrReconnectAttempt === 0", timeout=2000)
-        browser.close()
 
 
 def test_asr_websocket_reconnect_uses_capped_backoff_and_one_pending_timer(live_server):
     base_url, fake = live_server
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        page = browser.new_page()
-        page.goto(base_url)
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
         page.get_by_role("button", name="语音字幕").click()
 
         assert page.evaluate(
@@ -750,10 +787,42 @@ def test_asr_websocket_reconnect_uses_capped_backoff_and_one_pending_timer(live_
             }
             """
         )
-        browser.close()
 
 
 def test_web_fixtures_restore_shared_app_state_and_output_queue():
     for name, original in _INITIAL_APP_STATE.items():
         assert getattr(app_module.app.state, name) is original
     assert app_module.bot_engine._output_queue is _INITIAL_BOT_OUTPUT_QUEUE
+
+
+def test_local_browser_session_blocks_external_assets(live_server):
+    base_url, _fake = live_server
+    with sync_playwright() as playwright:
+        started = time.monotonic()
+        with _local_browser_session(playwright) as session:
+            page = session.context.new_page()
+            page.goto(base_url, wait_until="domcontentloaded")
+            expect(page.locator(".sidebar-brand")).to_contain_text("Live Bot")
+            assert time.monotonic() - started < 10
+            assert session.blocked_external_urls == [
+                "https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"
+            ]
+
+
+def test_local_browser_session_closes_after_page_exception(live_server):
+    base_url, _fake = live_server
+
+    class ExpectedPageFailure(RuntimeError):
+        pass
+
+    session = None
+    with sync_playwright() as playwright:
+        with pytest.raises(ExpectedPageFailure):
+            with _local_browser_session(playwright) as session:
+                page = session.context.new_page()
+                page.goto(base_url, wait_until="domcontentloaded")
+                raise ExpectedPageFailure("fixture assertion failed")
+
+        assert session is not None
+        assert session.context.pages == []
+        assert session.browser.is_connected() is False
