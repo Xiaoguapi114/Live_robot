@@ -16,17 +16,20 @@ WINDOW_BYTES = int(BYTES_PER_SECOND * WINDOW_SECONDS)
 OVERLAP_BYTES = int(BYTES_PER_SECOND * OVERLAP_SECONDS)
 
 
-def test_window_assembler_emits_four_seconds_then_advances_by_three_point_two():
+def test_window_assembler_emits_six_seconds_then_advances_by_five():
     assembler = PcmWindowAssembler()
     first = b"a" * WINDOW_BYTES
-    second_new_audio = b"b" * (BYTES_PER_SECOND * 32 // 10)
+    second_new_audio = b"b" * (BYTES_PER_SECOND * 5)
 
+    assert WINDOW_SECONDS == 6.0
+    assert OVERLAP_SECONDS == 1.0
+    assert len(first) == 16_000 * 2 * 6
     assert assembler.feed(first) == [(0, first)]
 
     windows = assembler.feed(second_new_audio)
 
     assert len(windows) == 1
-    assert windows[0][0] == 3200
+    assert windows[0][0] == 5000
     assert windows[0][1][:OVERLAP_BYTES] == first[-OVERLAP_BYTES:]
 
 
@@ -44,7 +47,7 @@ def test_window_assembler_emits_multiple_windows_from_one_feed():
 
     windows = assembler.feed(audio)
 
-    assert [start_ms for start_ms, _ in windows] == [0, 3200, 6400]
+    assert [start_ms for start_ms, _ in windows] == [0, 5000, 10000]
     assert all(len(window) == WINDOW_BYTES for _, window in windows)
 
 

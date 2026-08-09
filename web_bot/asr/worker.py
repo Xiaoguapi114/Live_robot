@@ -13,6 +13,12 @@ from typing import Callable
 
 import numpy
 
+from .options import (
+    AsrOptionError,
+    normalize_asr_language,
+    normalize_initial_prompt,
+    whisper_language,
+)
 from .protocol import ProtocolError, decode_message, encode_message, make_message, redact_sensitive
 from .stream_resolver import StreamResolutionError, resolve_stream
 from .transcript import (
@@ -50,7 +56,8 @@ class WorkerSettings:
     device: str = "cuda"
     compute_type: str = "float16"
     language: str = "zh"
-    beam_size: int = 1
+    initial_prompt: str = ""
+    beam_size: int = 5
 
 
 def build_ffmpeg_args(executable: str, stream_url: str, referer: str) -> list[str]:
@@ -145,7 +152,6 @@ def run_session(
     control_errors: queue.Queue | None = None,
 ) -> None:
     """Run one model instance across reconnecting live-stream captures."""
-    settings = WorkerSettings()
     process = None
     reader_thread = None
     stderr_thread = None
@@ -159,6 +165,21 @@ def run_session(
         return True
 
     try:
+        try:
+            settings = WorkerSettings(
+                language=normalize_asr_language(start_data.get("language", "zh")),
+                initial_prompt=normalize_initial_prompt(start_data.get("initial_prompt", "")),
+            )
+        except AsrOptionError as error:
+            message = (
+                "识别语言无效"
+                if error.code == "invalid_language"
+                else "识别提示词无效"
+            )
+            _emit_error(emit, error.code, message, False)
+            stopped_reason = error.code
+            return
+
         room_id = _room_id(start_data.get("room_id"))
         if room_id is None:
             _emit_error(emit, "invalid_room_id", "直播间号无效", False)
@@ -421,12 +442,13 @@ def _transcribe_window(
     try:
         segments, _ = model.transcribe(
             pcm_float32,
-            language=settings.language,
+            language=whisper_language(settings.language),
             beam_size=settings.beam_size,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 300},
             condition_on_previous_text=False,
             word_timestamps=False,
+            initial_prompt=settings.initial_prompt or None,
         )
         text = "".join(str(getattr(segment, "text", "")) for segment in segments)
     except Exception as error:

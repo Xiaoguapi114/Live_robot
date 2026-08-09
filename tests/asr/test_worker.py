@@ -66,7 +66,8 @@ def test_worker_settings_are_frozen_cuda_turbo_defaults():
         device="cuda",
         compute_type="float16",
         language="zh",
-        beam_size=1,
+        initial_prompt="",
+        beam_size=5,
     )
     with pytest.raises(FrozenInstanceError):
         settings.model = "small"
@@ -145,14 +146,25 @@ def test_put_latest_drops_oldest_when_capacity_two():
     assert [pending.get_nowait(), pending.get_nowait()] == ["second", "third"]
 
 
-def test_run_session_loads_once_and_transcribes_normalized_pcm(capsys):
+@pytest.mark.parametrize(
+    ("options", "expected_language", "expected_prompt"),
+    [
+        ({}, "zh", None),
+        ({"language": "ja", "initial_prompt": "  初音未来  "}, "ja", "初音未来"),
+        ({"language": "en", "initial_prompt": "VTuber names"}, "en", "VTuber names"),
+        ({"language": "auto"}, None, None),
+    ],
+)
+def test_run_session_loads_once_and_transcribes_normalized_pcm(
+    capsys, options, expected_language, expected_prompt
+):
     stop_event = threading.Event()
     emitted = []
     resolver_calls = []
     ffmpeg_calls = []
     model_factory_calls = []
     transcribe_calls = []
-    pcm = struct.pack("<h", 16384) * (16_000 * 4 + 16_000 * 32 // 10)
+    pcm = struct.pack("<h", 16384) * (16_000 * 6 + 16_000 * 5)
     process = FakeProcess(
         pcm=pcm,
         stderr=(
@@ -181,7 +193,7 @@ def test_run_session_loads_once_and_transcribes_normalized_pcm(capsys):
         return FakeModel()
 
     run_session(
-        {"room_id": 123, "cookie": "SESSDATA=cookie-secret"},
+        {"room_id": 123, "cookie": "SESSDATA=cookie-secret", **options},
         stop_event,
         emitted.append,
         resolver,
@@ -198,15 +210,16 @@ def test_run_session_loads_once_and_transcribes_normalized_pcm(capsys):
     assert len(transcribe_calls) == 2
     audio, kwargs = transcribe_calls[0]
     assert audio.dtype == numpy.float32
-    assert audio.shape == (16_000 * 4,)
+    assert audio.shape == (16_000 * 6,)
     assert float(audio[0]) == pytest.approx(0.5)
     assert kwargs == {
-        "language": "zh",
-        "beam_size": 1,
+        "language": expected_language,
+        "beam_size": 5,
         "vad_filter": True,
         "vad_parameters": {"min_silence_duration_ms": 300},
         "condition_on_previous_text": False,
         "word_timestamps": False,
+        "initial_prompt": expected_prompt,
     }
 
     assert [(message["type"], message["data"].get("state")) for message in emitted] == [
@@ -223,6 +236,47 @@ def test_run_session_loads_once_and_transcribes_normalized_pcm(capsys):
     diagnostic = capsys.readouterr().err
     assert "query-secret" not in diagnostic
     assert "https://cdn.invalid/live.flv?[REDACTED]" in diagnostic
+
+
+@pytest.mark.parametrize(
+    ("options", "expected_code", "expected_message"),
+    [
+        ({"language": "fr"}, "invalid_language", "识别语言无效"),
+        ({"initial_prompt": "字" * 501}, "invalid_initial_prompt", "识别提示词无效"),
+    ],
+)
+def test_invalid_asr_options_stop_before_external_dependencies(
+    options, expected_code, expected_message
+):
+    calls = []
+    emitted = []
+
+    def unexpected_dependency(*args, **kwargs):
+        calls.append((args, kwargs))
+        pytest.fail("invalid ASR options must stop before external dependencies")
+
+    run_session(
+        {"room_id": 123, **options},
+        threading.Event(),
+        emitted.append,
+        unexpected_dependency,
+        unexpected_dependency,
+        unexpected_dependency,
+    )
+
+    assert calls == []
+    assert emitted == [
+        {
+            "version": 1,
+            "type": "error",
+            "data": {
+                "code": expected_code,
+                "message": expected_message,
+                "retryable": False,
+            },
+        },
+        {"version": 1, "type": "stopped", "data": {"reason": expected_code}},
+    ]
 
 
 def test_run_session_uses_interruptible_exact_reconnect_backoff():
@@ -283,8 +337,8 @@ def test_transcript_timestamps_continue_after_reconnect():
     stop_event = ImmediateRetryEvent()
     emitted = []
     processes = [
-        FakeProcess(pcm=struct.pack("<h", 1) * (16_000 * 4)),
-        FakeProcess(pcm=struct.pack("<h", 2) * (16_000 * 4)),
+        FakeProcess(pcm=struct.pack("<h", 1) * (16_000 * 6)),
+        FakeProcess(pcm=struct.pack("<h", 2) * (16_000 * 6)),
     ]
     transcribe_count = 0
     first_samples = []
@@ -312,8 +366,8 @@ def test_transcript_timestamps_continue_after_reconnect():
 
     transcripts = [message["data"] for message in emitted if message["type"] == "transcript"]
     assert [item["id"] for item in transcripts] == [1, 2]
-    assert [item["start_ms"] for item in transcripts] == [0, 4000]
-    assert [item["end_ms"] for item in transcripts] == [4000, 8000]
+    assert [item["start_ms"] for item in transcripts] == [0, 6000]
+    assert [item["end_ms"] for item in transcripts] == [6000, 12000]
     assert first_samples == pytest.approx([1 / 32768, 2 / 32768])
 
 
@@ -348,8 +402,8 @@ def test_backpressure_warning_is_throttled_across_reconnects(monkeypatch):
     emitted = []
     process_count = 0
     transcribe_count = 0
-    window_samples = 16_000 * 4
-    advance_samples = 16_000 * 32 // 10
+    window_samples = 16_000 * 6
+    advance_samples = 16_000 * 5
     pcm = struct.pack("<h", 1) * (window_samples + advance_samples * 6)
 
     def ffmpeg_factory(args):
@@ -395,7 +449,7 @@ def test_stop_terminates_ffmpeg_before_closing_reader_pipe():
             super().close()
 
     process = FakeProcess()
-    pcm = struct.pack("<h", 0) * (16_000 * 4)
+    pcm = struct.pack("<h", 0) * (16_000 * 6)
     process.stdout = OrderedPipe(process, pcm)
 
     class StoppingModel:
