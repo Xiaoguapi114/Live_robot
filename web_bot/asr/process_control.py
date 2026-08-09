@@ -59,7 +59,6 @@ anchor = None
 target = None
 group_id = None
 exit_code = 125
-owner_lost = threading.Event()
 cleanup_complete = threading.Event()
 cleanup_lock = threading.Lock()
 cleanup_started = False
@@ -99,7 +98,6 @@ def watch_owner():
             pass
     except OSError:
         pass
-    owner_lost.set()
     cleanup_group()
 
 signal.signal(signal.SIGTERM, terminate_launcher)
@@ -116,10 +114,9 @@ try:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         close_fds=True,
-        preexec_fn=lambda: os.setpgid(0, 0),
+        process_group=0,
     )
     group_id = anchor.pid
-    threading.Thread(target=watch_owner, name="asr-owner-watchdog", daemon=True).start()
     metadata = {
         "launcher_pid": os.getpid(),
         "anchor_pid": anchor.pid,
@@ -130,17 +127,15 @@ try:
     sys.stdout.buffer.flush()
     if os.read(sys.stdin.fileno(), 1) != b"\\0":
         raise EOFError("launcher acknowledgement missing")
-    if owner_lost.is_set():
-        raise EOFError("owner disappeared before target launch")
-
     target = subprocess.Popen(
         argv,
         stdin=sys.stdin.buffer,
         stdout=sys.stdout.buffer,
         stderr=sys.stderr.buffer,
         close_fds=True,
-        preexec_fn=lambda: os.setpgid(0, group_id),
+        process_group=group_id,
     )
+    threading.Thread(target=watch_owner, name="asr-owner-watchdog", daemon=True).start()
     exit_code = target.wait()
 finally:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)

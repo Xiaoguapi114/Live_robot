@@ -857,11 +857,13 @@ let wsAsr = null;
 let asrSubtitleCount = 0;
 let asrTranscriptIds = new Set();
 let asrReconnectTimer = null;
+let asrStableTimer = null;
 let asrReconnectAttempt = 0;
 let asrExplicitPageUnload = false;
 let asrRunning = false;
 let asrSessionGeneration = null;
 const ASR_RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 15000, 30000];
+const ASR_STABLE_CONNECTION_MS = 10000;
 
 function normalizeAsrRoomId(value) {
   const text = String(value || '').trim();
@@ -1006,6 +1008,13 @@ function connectAsrWS() {
   if (asrReconnectTimer) return;
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   wsAsr = new WebSocket(`${protocol}//${location.host}/ws/asr`);
+  wsAsr.onopen = () => {
+    if (asrStableTimer) clearTimeout(asrStableTimer);
+    asrStableTimer = setTimeout(() => {
+      asrStableTimer = null;
+      asrReconnectAttempt = 0;
+    }, ASR_STABLE_CONNECTION_MS);
+  };
   wsAsr.onmessage = event => {
     try {
       handleAsrMessage(JSON.parse(event.data));
@@ -1015,6 +1024,10 @@ function connectAsrWS() {
   };
   wsAsr.onclose = () => {
     wsAsr = null;
+    if (asrStableTimer) {
+      clearTimeout(asrStableTimer);
+      asrStableTimer = null;
+    }
     if (!asrExplicitPageUnload && (currentPage === 'asr' || asrRunning) && !asrReconnectTimer) {
       const delay = asrReconnectDelay(asrReconnectAttempt);
       asrReconnectAttempt += 1;
@@ -1043,15 +1056,12 @@ function handleAsrMessage(message) {
     observeAsrGeneration(message.data?.session_generation);
   } else if (message?.type === 'asr_status') {
     observeAsrGeneration(message.data?.session_generation);
-    asrReconnectAttempt = 0;
     renderAsrStatus(message.data);
   } else if (message?.type === 'transcript') {
     observeAsrGeneration(message.data?.session_generation);
-    asrReconnectAttempt = 0;
     appendSubtitle(message.data);
   } else if (message?.type === 'asr_system' && message.data?.message) {
     observeAsrGeneration(message.data?.session_generation);
-    asrReconnectAttempt = 0;
     toast(message.data.message, message.data.retryable ? 'info' : 'error');
   }
 }
@@ -1115,6 +1125,7 @@ function clearSubtitles() {
 window.addEventListener('beforeunload', () => {
   asrExplicitPageUnload = true;
   if (asrReconnectTimer) clearTimeout(asrReconnectTimer);
+  if (asrStableTimer) clearTimeout(asrStableTimer);
   if (wsAsr) wsAsr.close();
 });
 

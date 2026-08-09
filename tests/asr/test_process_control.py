@@ -5,6 +5,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -15,6 +16,9 @@ from web_bot.asr.process_control import ProcessTreeController
 
 HELPER = Path(__file__).parents[1] / "helpers" / "spawn_process_tree.py"
 OWNER_HELPER = Path(__file__).parents[1] / "helpers" / "spawn_asr_owner.py"
+OWNER_LAUNCH_WINDOW_HELPER = (
+    Path(__file__).parents[1] / "helpers" / "spawn_asr_owner_launch_window.py"
+)
 
 
 def process_exists(pid: int) -> bool:
@@ -187,6 +191,196 @@ async def test_posix_owner_death_removes_launcher_worker_and_descendant():
             launcher_pid = metadata["launcher"]
             if process_is_live(launcher_pid):
                 os.kill(launcher_pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launch signalling is platform-specific")
+@pytest.mark.asyncio
+async def test_posix_owner_death_during_acknowledged_launch_cannot_leave_target(tmp_path):
+    target_pid_file = tmp_path / "target.pid"
+    owner = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(OWNER_LAUNCH_WINDOW_HELPER),
+        str(target_pid_file),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    metadata = None
+    target_pid = None
+    try:
+        assert owner.stdout is not None
+        line = await asyncio.wait_for(owner.stdout.readline(), timeout=5)
+        metadata = json.loads(line.decode())
+        assert metadata["owner"] == owner.pid
+        assert metadata["group"] == metadata["anchor"]
+
+        os.kill(owner.pid, signal.SIGKILL)
+        await asyncio.wait_for(owner.wait(), timeout=2)
+        os.kill(metadata["launcher"], signal.SIGCONT)
+
+        assert wait_until_not_live(metadata["launcher"], timeout=5)
+        assert wait_until_not_live(metadata["anchor"], timeout=5)
+        deadline = time.monotonic() + 1
+        while not target_pid_file.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        if target_pid_file.exists():
+            target_pid = int(target_pid_file.read_text(encoding="utf-8"))
+            assert wait_until_not_live(target_pid, timeout=5)
+    finally:
+        if owner.returncode is None:
+            owner.kill()
+            await owner.wait()
+        if metadata is not None:
+            launcher_pid = metadata["launcher"]
+            if process_is_live(launcher_pid):
+                os.kill(launcher_pid, signal.SIGCONT)
+                os.kill(launcher_pid, signal.SIGKILL)
+            group_id = metadata["group"]
+            anchor_pid = metadata["anchor"]
+            try:
+                group_is_owned = (
+                    os.getpgid(anchor_pid) == group_id
+                    and os.getsid(anchor_pid) == metadata["session"]
+                    and group_id != os.getpgrp()
+                )
+            except ProcessLookupError:
+                group_is_owned = False
+            if group_is_owned:
+                os.killpg(group_id, signal.SIGKILL)
+        if target_pid is not None and process_is_live(target_pid):
+            os.kill(target_pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups are platform-specific")
+@pytest.mark.asyncio
+async def test_posix_repeated_launch_and_kill_is_bounded():
+    async with asyncio.timeout(30):
+        for _attempt in range(20):
+            controller = ProcessTreeController()
+            try:
+                process = await asyncio.wait_for(
+                    controller.spawn(
+                        sys.executable,
+                        "-c",
+                        "import time; time.sleep(300)",
+                    ),
+                    timeout=2,
+                )
+                await asyncio.wait_for(controller.terminate(grace_seconds=0), timeout=2)
+                assert not process_is_live(process.pid)
+            finally:
+                await asyncio.wait_for(controller.terminate(grace_seconds=0), timeout=2)
+
+
+def test_posix_launcher_establishes_target_before_owner_cleanup(monkeypatch):
+    events = []
+    popen_calls = []
+    state = {
+        "owner_lost": False,
+        "target_established": False,
+        "watcher": None,
+    }
+
+    class FakeStream:
+        def __init__(self, fd):
+            self._fd = fd
+            self.buffer = self
+
+        def fileno(self):
+            return self._fd
+
+        def write(self, data):
+            events.append(("stdout", data))
+
+        def flush(self):
+            pass
+
+    class FakeChild:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def wait(self):
+            return 0
+
+        def poll(self):
+            return 0
+
+    class FakeThread:
+        def __init__(self, *, target, name, daemon):
+            assert name == "asr-owner-watchdog"
+            assert daemon is True
+            self._target = target
+
+        def start(self):
+            events.append("watchdog_started")
+            state["watcher"] = self._target
+            if state["owner_lost"]:
+                self._target()
+
+    def fake_popen(argv, **kwargs):
+        popen_calls.append((argv, kwargs))
+        if len(popen_calls) == 1:
+            events.append("anchor_established")
+            return FakeChild(6001)
+
+        events.append("target_launch_started")
+        state["owner_lost"] = True
+        if state["watcher"] is not None:
+            state["watcher"]()
+        state["target_established"] = True
+        events.append("target_established")
+        return FakeChild(6002)
+
+    def fake_read(fd, _size):
+        if fd == 91:
+            events.append(("owner_eof", state["target_established"]))
+            return b""
+        assert fd == 73
+        return b"\0"
+
+    def fake_killpg(_group_id, requested_signal):
+        events.append(("group_signal", requested_signal, state["target_established"]))
+
+    monkeypatch.setattr(process_control.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(threading, "Thread", FakeThread)
+    monkeypatch.setattr(process_control.os, "read", fake_read)
+    monkeypatch.setattr(process_control.os, "close", lambda _fd: None)
+    monkeypatch.setattr(process_control.os, "getsid", lambda _pid: 5000, raising=False)
+    monkeypatch.setattr(process_control.os, "killpg", fake_killpg, raising=False)
+    monkeypatch.setattr(process_control.signal, "signal", lambda *_args: None)
+    monkeypatch.setattr(
+        process_control.signal,
+        "SIGTERM",
+        process_control.SIGTERM,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        process_control.signal,
+        "SIGKILL",
+        process_control.SIGKILL,
+        raising=False,
+    )
+    monkeypatch.setattr(process_control.sys, "argv", ["launcher", '["worker"]', "91"])
+    monkeypatch.setattr(process_control.sys, "stdin", FakeStream(73))
+    monkeypatch.setattr(process_control.sys, "stdout", FakeStream(74))
+    monkeypatch.setattr(process_control.sys, "stderr", FakeStream(75))
+
+    with pytest.raises(SystemExit, match="0"):
+        exec(process_control._POSIX_LAUNCHER_CODE, {})
+
+    assert "watchdog_started" in events
+    assert events.index("target_established") < events.index("watchdog_started")
+    assert [
+        event[1:]
+        for event in events
+        if isinstance(event, tuple) and event[0] == "group_signal"
+    ] == [
+        (signal.SIGTERM, True),
+        (signal.SIGKILL, True),
+    ]
+    assert popen_calls[0][1]["process_group"] == 0
+    assert popen_calls[1][1]["process_group"] == 6001
+    assert all("preexec_fn" not in kwargs for _argv, kwargs in popen_calls)
 
 
 class FakeProcess:

@@ -206,7 +206,7 @@ def test_index_exposes_independent_asr_controls(client):
     stylesheet = soup.select_one('link[href^="/static/css/style.css?"]')["href"]
     script = soup.select_one('script[src^="/static/js/app.js?"]')["src"]
     assert stylesheet.endswith("?v=20260803-asr-hardening")
-    assert script.endswith("?v=20260803-asr-hardening")
+    assert script.endswith("?v=20260809-asr-residual-fix")
 
 
 def test_asr_javascript_stays_isolated_and_uses_safe_subtitle_nodes():
@@ -358,6 +358,103 @@ def test_two_open_pages_accept_reused_transcript_id_after_generation_reset(live_
         browser.close()
 
 
+def test_asr_websocket_short_status_flaps_advance_through_capped_backoff(live_server):
+    base_url, fake = live_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.goto(base_url)
+        page.evaluate(
+            """
+            () => {
+              ASR_RECONNECT_DELAYS.splice(0, 6, 41, 83, 127, 179, 233, 307);
+              window.__asrStatusCount = 0;
+              window.__asrScheduledDelays = [];
+              const originalHandleAsrMessage = handleAsrMessage;
+              handleAsrMessage = message => {
+                if (message?.type === 'asr_status') window.__asrStatusCount += 1;
+                originalHandleAsrMessage(message);
+              };
+              const originalSetTimeout = window.setTimeout.bind(window);
+              window.setTimeout = (callback, delay, ...args) => {
+                if (ASR_RECONNECT_DELAYS.includes(delay)) {
+                  window.__asrScheduledDelays.push(delay);
+                }
+                return originalSetTimeout(callback, delay, ...args);
+              };
+            }
+            """
+        )
+        page.evaluate(
+            """
+            async () => {
+              const response = await fetch('/api/asr/start', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ room_id: 123456 }),
+              });
+              if (!response.ok) throw new Error(`ASR start failed: ${response.status}`);
+            }
+            """
+        )
+        page.get_by_role("button", name="语音字幕").click()
+
+        expected_delays = [41, 83, 127, 179, 233, 307, 307]
+        for flap_number, expected_delay in enumerate(expected_delays, start=1):
+            page.wait_for_function(
+                "expected => window.__asrStatusCount >= expected",
+                arg=flap_number,
+                timeout=2000,
+            )
+            fake.close_asr_sockets_on_server()
+            page.wait_for_function(
+                "expected => window.__asrScheduledDelays.length >= expected",
+                arg=flap_number,
+                timeout=2000,
+            )
+            assert page.evaluate("window.__asrScheduledDelays.at(-1)") == expected_delay
+
+        assert page.evaluate("window.__asrScheduledDelays") == expected_delays
+        browser.close()
+
+
+def test_asr_websocket_resets_backoff_only_after_stable_open_interval(live_server):
+    base_url, _fake = live_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.goto(base_url)
+        page.evaluate(
+            """
+            () => {
+              window.__asrStatusCount = 0;
+              window.__asrStableTimerScheduled = false;
+              const originalHandleAsrMessage = handleAsrMessage;
+              handleAsrMessage = message => {
+                if (message?.type === 'asr_status') window.__asrStatusCount += 1;
+                originalHandleAsrMessage(message);
+              };
+              const originalSetTimeout = window.setTimeout.bind(window);
+              window.setTimeout = (callback, delay, ...args) => {
+                if (delay === 10000) {
+                  window.__asrStableTimerScheduled = true;
+                  return originalSetTimeout(callback, 1000, ...args);
+                }
+                return originalSetTimeout(callback, delay, ...args);
+              };
+              asrReconnectAttempt = 4;
+            }
+            """
+        )
+        page.get_by_role("button", name="语音字幕").click()
+
+        page.wait_for_function("window.__asrStatusCount >= 1", timeout=2000)
+        assert page.evaluate("asrReconnectAttempt") == 4
+        page.wait_for_function("window.__asrStableTimerScheduled", timeout=2000)
+        page.wait_for_function("asrReconnectAttempt === 0", timeout=2000)
+        browser.close()
+
+
 def test_asr_websocket_reconnect_uses_capped_backoff_and_one_pending_timer(live_server):
     base_url, fake = live_server
     with sync_playwright() as playwright:
@@ -373,9 +470,6 @@ def test_asr_websocket_reconnect_uses_capped_backoff_and_one_pending_timer(live_
         page.locator("#asr-room").fill("123456")
         page.get_by_role("button", name="启动监听").click()
         expect(page.locator("#asr-status")).to_have_text("启动中...")
-        page.evaluate("asrReconnectAttempt = 4")
-        fake.set_state_on_server("running")
-        page.wait_for_function("asrReconnectAttempt === 0")
 
         page.evaluate("asrReconnectAttempt = 4")
         fake.close_asr_sockets_on_server()
