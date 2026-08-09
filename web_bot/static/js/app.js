@@ -872,14 +872,22 @@ function normalizeAsrRoomId(value) {
   return match ? Number(match[1]) || 0 : 0;
 }
 
+function asrLanguageLabel(value) {
+  return ({ zh: '中文', ja: '日语', en: '英语', auto: '自动识别' })[value] || '中文';
+}
+
 function renderAsrStatus(data) {
   const btnStart = document.getElementById('btn-asr-start');
   const btnStop = document.getElementById('btn-asr-stop');
   const badge = document.getElementById('asr-status');
-  if (!btnStart || !btnStop || !badge) return;
+  const roomInput = document.getElementById('asr-room');
+  const languageSelect = document.getElementById('asr-language');
+  const promptInput = document.getElementById('asr-initial-prompt');
+  if (!btnStart || !btnStop || !badge || !roomInput || !languageSelect || !promptInput) return;
 
   const state = String(data?.state || 'stopped');
   const room = formatRoomDisplay(data);
+  const language = asrLanguageLabel(data?.language);
   const lastError = data?.last_error && typeof data.last_error === 'object'
     ? data.last_error
     : null;
@@ -900,6 +908,10 @@ function renderAsrStatus(data) {
     btnStop.disabled = disabled;
     btnStop.textContent = text;
   };
+  const inputsDisabled = !['stopped', 'error'].includes(state);
+  for (const input of [roomInput, languageSelect, promptInput]) {
+    input.disabled = inputsDisabled;
+  }
 
   if (state === 'starting') {
     asrRunning = true;
@@ -916,7 +928,7 @@ function renderAsrStatus(data) {
     badge.className = 'badge';
   } else if (state === 'running') {
     showStop();
-    badge.textContent = room ? `监听中 · ${room}` : '监听中';
+    badge.textContent = room ? `监听中 · ${room} · ${language}` : `监听中 · ${language}`;
     badge.className = 'badge live';
   } else if (state === 'reconnecting') {
     showStop();
@@ -955,22 +967,29 @@ async function updateAsrControls() {
 }
 
 async function startAsr() {
-  const input = document.getElementById('asr-room');
-  const roomId = normalizeAsrRoomId(input?.value);
+  const roomInput = document.getElementById('asr-room');
+  const languageSelect = document.getElementById('asr-language');
+  const promptInput = document.getElementById('asr-initial-prompt');
+  const roomId = normalizeAsrRoomId(roomInput?.value);
   if (!roomId) {
     toast('请填写正确的直播间号或直播链接', 'error');
     return;
   }
-  input.value = String(roomId);
-  const btn = document.getElementById('btn-asr-start');
-  btn.disabled = true;
-  btn.textContent = '启动中...';
+  const language = String(languageSelect?.value || 'zh').trim();
+  const initialPrompt = String(promptInput?.value || '').trim().slice(0, 500);
+  roomInput.value = String(roomId);
+  promptInput.value = initialPrompt;
+  renderAsrStatus({ state: 'starting', running: true, language });
 
   try {
     const response = await fetch('/api/asr/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ room_id: roomId }),
+      body: JSON.stringify({
+        room_id: roomId,
+        language,
+        initial_prompt: initialPrompt,
+      }),
     });
     const data = await response.json();
     if (!response.ok || !data.ok) throw new Error(data.message || '启动监听失败');

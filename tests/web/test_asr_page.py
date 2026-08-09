@@ -24,6 +24,8 @@ class FakeAsrManager:
         self.room_id = None
         self.real_room_id = None
         self.model = "turbo"
+        self.language = "zh"
+        self.initial_prompt = ""
         self.last_error = None
         self.session_generation = None
         self.generation_number = 0
@@ -40,6 +42,7 @@ class FakeAsrManager:
             "room_id": self.room_id,
             "real_room_id": self.real_room_id,
             "model": self.model,
+            "language": self.language,
             "last_error": self.last_error,
             "session_generation": self.session_generation,
         }
@@ -53,8 +56,10 @@ class FakeAsrManager:
         self, room_id, _cookie="", language="zh", initial_prompt=""
     ):
         self.loop = asyncio.get_running_loop()
-        self.started_with = room_id
+        self.started_with = (room_id, _cookie, language, initial_prompt)
         self.room_id = room_id
+        self.language = language
+        self.initial_prompt = initial_prompt
         self.real_room_id = None
         self.last_error = None
         self.generation_number += 1
@@ -116,7 +121,7 @@ class FakeAsrManager:
         async def set_state():
             self.state = state
             self.last_error = last_error
-            if state == "stopped":
+            if state in {"stopped", "error"}:
                 self.process_running = False
             elif state != "stopped":
                 self.process_running = True
@@ -204,11 +209,22 @@ def test_index_exposes_independent_asr_controls(client):
     assert soup.select_one("#page-asr") is not None
     assert soup.select_one("#btn-asr-start").get_text(strip=True) == "启动监听"
     assert soup.select_one("#btn-asr-stop").get_text(strip=True) == "停止监听"
+    language = soup.select_one("#asr-language")
+    assert [(option["value"], option.get_text(strip=True)) for option in language.select("option")] == [
+        ("zh", "中文"),
+        ("ja", "日语"),
+        ("en", "英语"),
+        ("auto", "自动识别"),
+    ]
+    assert language.select_one("option[selected]")["value"] == "zh"
+    prompt = soup.select_one("#asr-initial-prompt")
+    assert prompt.name == "textarea"
+    assert prompt.get("maxlength") == "500"
     assert soup.select_one("#subtitle-container").get("aria-live") == "polite"
     stylesheet = soup.select_one('link[href^="/static/css/style.css?"]')["href"]
     script = soup.select_one('script[src^="/static/js/app.js?"]')["src"]
-    assert stylesheet.endswith("?v=20260803-asr-hardening")
-    assert script.endswith("?v=20260809-asr-residual-fix")
+    assert stylesheet.endswith("?v=20260809-asr-language-prompt")
+    assert script.endswith("?v=20260809-asr-language-prompt")
 
 
 def test_asr_javascript_stays_isolated_and_uses_safe_subtitle_nodes():
@@ -248,12 +264,19 @@ def test_asr_subtitle_page_controls_stream_bound_and_xss_safe(live_server):
         page.goto(base_url)
         page.get_by_role("button", name="语音字幕").click()
         page.locator("#asr-room").fill("123456")
+        page.locator("#asr-language").select_option("ja")
+        page.locator("#asr-initial-prompt").fill("  初音未来  ")
         page.get_by_role("button", name="启动监听").click()
         expect(page.locator("#asr-status")).to_have_text("启动中...")
         expect(page.locator("#btn-asr-start")).to_be_disabled()
-        assert fake.started_with == 123456
+        assert fake.started_with == (123456, "configured-cookie", "ja", "初音未来")
+        for selector in ("#asr-room", "#asr-language", "#asr-initial-prompt"):
+            expect(page.locator(selector)).to_be_disabled()
         fake.set_state_on_server("running")
         expect(page.locator("#asr-status")).to_have_text(re.compile("监听中"))
+        expect(page.locator("#asr-status")).to_contain_text("日语")
+        for selector in ("#asr-room", "#asr-language", "#asr-initial-prompt"):
+            expect(page.locator(selector)).to_be_disabled()
 
         fake.publish_transcript_to_server(0, "subtitle-0 <img src=x onerror=alert(1)>")
         expect(page.locator("#subtitle-container")).to_contain_text(
@@ -283,6 +306,17 @@ def test_asr_subtitle_page_controls_stream_bound_and_xss_safe(live_server):
         expect(page.locator("#btn-asr-stop")).to_be_disabled()
         fake.complete_stop_on_server()
         expect(page.locator("#asr-status")).to_have_text("未启动")
+        for selector in ("#asr-room", "#asr-language", "#asr-initial-prompt"):
+            expect(page.locator(selector)).to_be_enabled()
+
+        prompt_xss = '<img id="asr-prompt-xss" src=x onerror="window.__asrPromptXss=true">'
+        page.evaluate("window.__asrPromptXss = false")
+        page.locator("#asr-initial-prompt").fill(prompt_xss)
+        page.get_by_role("button", name="启动监听").click()
+        expect(page.locator("#asr-status")).to_have_text("启动中...")
+        assert fake.started_with == (123456, "configured-cookie", "ja", prompt_xss)
+        expect(page.locator("#asr-prompt-xss")).to_have_count(0)
+        assert page.evaluate("window.__asrPromptXss") is False
         browser.close()
 
 
@@ -301,6 +335,8 @@ def test_asr_page_renders_every_lifecycle_state_and_terminal_error(live_server):
         page.locator("#asr-room").fill("123456")
         page.get_by_role("button", name="启动监听").click()
         expect(page.locator("#asr-status")).to_have_text("启动中...")
+        for selector in ("#asr-room", "#asr-language", "#asr-initial-prompt"):
+            expect(page.locator(selector)).to_be_disabled()
 
         for state, label in (
             ("loading_model", "加载模型..."),
@@ -310,17 +346,23 @@ def test_asr_page_renders_every_lifecycle_state_and_terminal_error(live_server):
         ):
             fake.set_state_on_server(state)
             expect(page.locator("#asr-status")).to_have_text(label)
+            for selector in ("#asr-room", "#asr-language", "#asr-initial-prompt"):
+                expect(page.locator(selector)).to_be_disabled()
 
         fake.set_state_on_server("error", error)
         expect(page.locator("#asr-status")).to_have_text(
             "错误 · 未检测到可用 NVIDIA CUDA 环境"
         )
-        expect(page.locator("#btn-asr-stop")).to_be_visible()
+        expect(page.locator("#btn-asr-start")).to_be_visible()
+        for selector in ("#asr-room", "#asr-language", "#asr-initial-prompt"):
+            expect(page.locator(selector)).to_be_enabled()
         fake.set_state_on_server("stopped", error)
         expect(page.locator("#asr-status")).to_have_text(
             "错误 · 未检测到可用 NVIDIA CUDA 环境"
         )
         expect(page.locator("#btn-asr-start")).to_be_visible()
+        for selector in ("#asr-room", "#asr-language", "#asr-initial-prompt"):
+            expect(page.locator(selector)).to_be_enabled()
         browser.close()
 
 

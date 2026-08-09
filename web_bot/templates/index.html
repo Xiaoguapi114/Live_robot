@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Bilibili Live Bot</title>
 <link rel="icon" href="/static/logo/pipi.jpg">
-<link rel="stylesheet" href="/static/css/style.css?v=20260803-asr-hardening">
+<link rel="stylesheet" href="/static/css/style.css?v=20260809-asr-language-prompt">
 </head>
 <body>
 
@@ -394,10 +394,23 @@
           <strong>Live Captions</strong>
         </div>
       </div>
-      <div class="card">
+      <div class="card asr-settings">
         <div class="field">
           <label class="field-label" for="asr-room">直播间 ID</label>
           <input type="text" class="input" id="asr-room" inputmode="numeric" placeholder="直播间号或完整直播链接">
+        </div>
+        <div class="field">
+          <label class="field-label" for="asr-language">识别语言</label>
+          <select class="input" id="asr-language">
+            <option value="zh" selected>中文</option>
+            <option value="ja">日语</option>
+            <option value="en">英语</option>
+            <option value="auto">自动识别</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="asr-initial-prompt">提示词（可选）</label>
+          <textarea class="input" id="asr-initial-prompt" maxlength="500" placeholder="例如：直播主题、专有名词或主播昵称"></textarea>
         </div>
       </div>
       <div class="card monitor-shell">
@@ -420,7 +433,7 @@
 <div class="toast-container" id="toast-container"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
-<script src="/static/js/app.js?v=20260809-asr-residual-fix"></script>
+<script src="/static/js/app.js?v=20260809-asr-language-prompt"></script>
 
 </body>
 </html>

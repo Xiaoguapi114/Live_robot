@@ -647,6 +647,14 @@ body.has-anime-bg .ambient-layer::before { opacity: 0.96; }
 /* Fields */
 .field { margin-bottom: 14px; flex: 1; min-width: 0; }
 .field:last-child { margin-bottom: 0; }
+.asr-settings {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(150px, 0.55fr) minmax(0, 1.25fr);
+  gap: 14px;
+  align-items: start;
+}
+.asr-settings .field { margin-bottom: 0; }
+#asr-initial-prompt { min-height: 82px; }
 .field-label {
   display: block;
   font-size: 12.5px;
@@ -1179,6 +1187,7 @@ select.input option {
   .hero-ribbon { display: none; }
   .page-hero::after { display: none; }
   .grid-2 { grid-template-columns: 1fr; }
+  .asr-settings { grid-template-columns: 1fr; }
   .field-row { flex-direction: column; gap: 0; }
 }
 
