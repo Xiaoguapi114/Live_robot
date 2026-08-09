@@ -436,3 +436,121 @@ async def test_handle_asr_event_does_not_wait_for_collection_timers(short_timeou
 
     assert harness.requests == []
     await harness.coordinator.close()
+
+
+async def install_blocked_cancellation_timer(harness):
+    collection = harness.coordinator._collection
+    assert collection is not None
+    await harness.coordinator._cancel_task(collection.first_or_idle_task)
+    cancellation_entered = asyncio.Event()
+    release_cancellation = asyncio.Event()
+
+    async def block_after_cancellation():
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancellation_entered.set()
+            while not release_cancellation.is_set():
+                try:
+                    await release_cancellation.wait()
+                except asyncio.CancelledError:
+                    continue
+
+    task = asyncio.create_task(block_after_cancellation())
+    harness.coordinator._owned_tasks.add(task)
+    task.add_done_callback(harness.coordinator._timer_done)
+    collection.first_or_idle_task = task
+    await asyncio.sleep(0)
+    return cancellation_entered, release_cancellation
+
+
+@pytest.mark.parametrize(
+    "transition_event",
+    [
+        asr_status(state="stopped", real_room_id=None),
+        asr_status(generation="generation-b"),
+        asr_status(real_room_id=654321),
+    ],
+    ids=("stop", "new_generation", "room_change"),
+)
+async def test_lifecycle_transition_is_published_before_cancellation_await(
+    short_timeouts, transition_event
+):
+    harness = Harness()
+    await harness.start_asr()
+    await harness.coordinator.handle_asr_event(transcript(1, "皮皮酱第一轮"))
+    cancellation_entered, release_cancellation = (
+        await install_blocked_cancellation_timer(harness)
+    )
+    transition = asyncio.create_task(
+        harness.coordinator.handle_asr_event(transition_event)
+    )
+    try:
+        await asyncio.wait_for(cancellation_entered.wait(), 0.1)
+
+        await harness.coordinator.handle_asr_event(
+            transcript(2, "皮皮酱竞争字幕")
+        )
+
+        assert [stage for stage, _ in harness.events].count("detected") == 1
+        assert harness.coordinator._collection is None
+    finally:
+        release_cancellation.set()
+        await transition
+        await harness.coordinator.close()
+
+
+async def test_close_blocks_interleaved_and_all_future_events(short_timeouts):
+    harness = Harness()
+    await harness.start_asr()
+    await harness.coordinator.handle_asr_event(transcript(1, "皮皮酱第一轮"))
+    cancellation_entered, release_cancellation = (
+        await install_blocked_cancellation_timer(harness)
+    )
+    closing = asyncio.create_task(harness.coordinator.close())
+    try:
+        await asyncio.wait_for(cancellation_entered.wait(), 0.1)
+        await harness.coordinator.handle_asr_event(
+            transcript(2, "皮皮酱关闭竞争字幕")
+        )
+        assert [stage for stage, _ in harness.events].count("detected") == 1
+    finally:
+        release_cancellation.set()
+        await closing
+
+    await harness.coordinator.handle_asr_event(asr_status())
+    await harness.coordinator.handle_asr_event(transcript(3, "皮皮酱关闭后字幕"))
+
+    assert [stage for stage, _ in harness.events].count("detected") == 1
+    assert harness.coordinator._collection is None
+    assert harness.coordinator._owned_tasks == set()
+
+
+async def test_dedupe_window_is_bounded_and_evicts_oldest_disabled_ids(
+    monkeypatch, short_timeouts
+):
+    monkeypatch.setattr(
+        voice_dialogue, "MAX_DEDUPLICATION_IDS", 3, raising=False
+    )
+    harness = Harness(enabled=False)
+    await harness.start_asr()
+    try:
+        for identifier in (1, 2, 3, 4):
+            await harness.coordinator.handle_asr_event(
+                transcript(identifier, f"皮皮酱禁用字幕{identifier}")
+            )
+
+        assert len(harness.coordinator._seen_transcript_ids) == 3
+        harness.runtime = VoiceDialogueRuntime(True, ("皮皮酱",), True, ROOM_ID)
+        await harness.coordinator.handle_asr_event(
+            transcript(2, "皮皮酱窗口内重复")
+        )
+        assert harness.events == []
+
+        await harness.coordinator.handle_asr_event(
+            transcript(1, "皮皮酱已淘汰字幕")
+        )
+        assert [stage for stage, _ in harness.events] == ["detected"]
+        assert len(harness.coordinator._seen_transcript_ids) == 3
+    finally:
+        await harness.coordinator.close()

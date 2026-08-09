@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import unicodedata
+from collections import deque
 from dataclasses import dataclass
 from typing import Callable
 
@@ -16,6 +17,7 @@ TOTAL_TIMEOUT_SECONDS = 18.0
 VOICE_REQUEST_TTL_SECONDS = 30.0
 MAX_COMBINED_TEXT_CHARS = 2000
 ROOM_MISMATCH_WARNING_SECONDS = 30.0
+MAX_DEDUPLICATION_IDS = 512
 
 
 @dataclass(frozen=True)
@@ -69,10 +71,14 @@ class VoiceDialogueCoordinator:
         self._collection: _Collection | None = None
         self._seen_generation: str | None = None
         self._seen_transcript_ids: set[int | str] = set()
+        self._seen_transcript_order: deque[int | str] = deque()
         self._last_room_mismatch_warning: float | None = None
         self._owned_tasks: set[asyncio.Task[None]] = set()
+        self._closed = False
 
     async def handle_asr_event(self, event: object) -> None:
+        if self._closed:
+            return
         if not isinstance(event, dict) or not isinstance(event.get("data"), dict):
             return
         if event.get("type") == "asr_status":
@@ -95,23 +101,26 @@ class VoiceDialogueCoordinator:
             return
 
         if generation != self._seen_generation:
-            self._seen_generation = generation
-            self._seen_transcript_ids.clear()
-        if identifier in self._seen_transcript_ids:
+            self._reset_seen_generation(generation)
+        if not self._remember_transcript_id(identifier):
             return
-        self._seen_transcript_ids.add(identifier)
 
         runtime = self._runtime_provider()
-        if self._collection is not None:
-            if not self._runtime_allows_collection(runtime, self._collection.room_id):
+        collection = self._collection
+        if collection is not None:
+            if generation != collection.generation:
+                return
+            if not self._runtime_allows_collection(runtime, collection.room_id):
                 reason = "config_disabled" if not runtime.enabled else "bot_stopped"
                 if runtime.enabled and runtime.bot_running:
                     reason = "room_changed"
                 await self._cancel_collection(reason)
                 return
-            await self._collect_follow_up(identifier, text)
+            await self._collect_follow_up(generation, identifier, text)
             return
         if not (
+            not self._closed
+            and
             runtime.enabled
             and runtime.bot_running
             and type(runtime.bot_real_room_id) is int
@@ -160,23 +169,44 @@ class VoiceDialogueCoordinator:
             real_room_id = self._asr_real_room_id
 
         collection = self._collection
+        cancellation_reason = None
         if collection is not None:
             if generation != collection.generation:
-                await self._cancel_collection("session_changed")
+                cancellation_reason = "session_changed"
             elif state not in {"running", "reconnecting"}:
-                await self._cancel_collection("asr_stopped")
+                cancellation_reason = "asr_stopped"
             elif real_room_id != collection.room_id:
-                await self._cancel_collection("room_changed")
+                cancellation_reason = "room_changed"
 
         self._asr_state = state
         self._asr_generation = generation
         self._asr_real_room_id = real_room_id
         if generation != self._seen_generation:
-            self._seen_generation = generation
-            self._seen_transcript_ids.clear()
+            self._reset_seen_generation(generation)
+        if cancellation_reason is not None:
+            await self._cancel_collection(cancellation_reason)
+        if self._closed:
+            return
         self._warn_if_room_mismatch()
 
+    def _reset_seen_generation(self, generation: str | None) -> None:
+        self._seen_generation = generation
+        self._seen_transcript_ids.clear()
+        self._seen_transcript_order.clear()
+
+    def _remember_transcript_id(self, identifier: int | str) -> bool:
+        if identifier in self._seen_transcript_ids:
+            return False
+        if len(self._seen_transcript_order) >= MAX_DEDUPLICATION_IDS:
+            oldest = self._seen_transcript_order.popleft()
+            self._seen_transcript_ids.remove(oldest)
+        self._seen_transcript_ids.add(identifier)
+        self._seen_transcript_order.append(identifier)
+        return True
+
     def _warn_if_room_mismatch(self) -> None:
+        if self._closed:
+            return
         runtime = self._runtime_provider()
         if not (
             runtime.enabled
@@ -215,9 +245,16 @@ class VoiceDialogueCoordinator:
             and runtime.bot_real_room_id == room_id
         )
 
-    async def _collect_follow_up(self, identifier: int | str, text: str) -> None:
+    async def _collect_follow_up(
+        self, generation: str, identifier: int | str, text: str
+    ) -> None:
         collection = self._collection
-        if collection is None:
+        if (
+            self._closed
+            or collection is None
+            or generation != collection.generation
+            or generation != self._asr_generation
+        ):
             return
         collection.transcript_ids.append(identifier)
         collection.texts.append(text)
@@ -236,14 +273,16 @@ class VoiceDialogueCoordinator:
             self._finalize(collection)
             return
         await self._cancel_task(collection.first_or_idle_task)
-        if self._collection is collection:
+        if not self._closed and self._collection is collection:
             collection.first_or_idle_task = self._create_timer(
                 collection, IDLE_TIMEOUT_SECONDS
             )
 
     def _create_timer(
         self, collection: _Collection, delay: float
-    ) -> asyncio.Task[None]:
+    ) -> asyncio.Task[None] | None:
+        if self._closed or self._collection is not collection:
+            return None
         task = asyncio.create_task(self._timer(collection, delay))
         self._owned_tasks.add(task)
         task.add_done_callback(self._timer_done)
@@ -256,7 +295,7 @@ class VoiceDialogueCoordinator:
 
     async def _timer(self, collection: _Collection, delay: float) -> None:
         await asyncio.sleep(delay)
-        if self._collection is collection:
+        if not self._closed and self._collection is collection:
             self._finalize(collection)
 
     @staticmethod
@@ -277,7 +316,7 @@ class VoiceDialogueCoordinator:
         return tuple(capped)
 
     def _finalize(self, collection: _Collection) -> None:
-        if self._collection is not collection:
+        if self._closed or self._collection is not collection:
             return
         self._collection = None
         current_task = asyncio.current_task()
@@ -324,12 +363,15 @@ class VoiceDialogueCoordinator:
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        self._emit_event(
-            "cancelled",
-            {"message": "语音对话收集已取消", "reason": reason},
-        )
+        if not self._closed or reason == "closed":
+            self._emit_event(
+                "cancelled",
+                {"message": "语音对话收集已取消", "reason": reason},
+            )
 
     async def on_config_changed(self) -> None:
+        if self._closed:
+            return
         collection = self._collection
         if collection is None:
             return
@@ -342,9 +384,17 @@ class VoiceDialogueCoordinator:
             await self._cancel_collection("room_changed")
 
     async def on_bot_stopped(self) -> None:
+        if self._closed:
+            return
         await self._cancel_collection("bot_stopped")
 
     async def close(self) -> None:
+        if self._closed:
+            tasks = tuple(self._owned_tasks)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            return
+        self._closed = True
         await self._cancel_collection("closed")
         tasks = tuple(self._owned_tasks)
         for task in tasks:
