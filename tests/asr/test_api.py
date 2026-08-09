@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers, URL
 
 from web_bot import app as app_module
 
@@ -16,6 +17,9 @@ class FakeAsrManager:
         self.real_room_id = None
         self.model = "turbo"
         self.last_error = None
+        self.session_generation = None
+        self.generation_number = 0
+        self.publish_on_start = False
         self.started_with = None
         self.stop_reasons = []
         self.closed = False
@@ -29,7 +33,17 @@ class FakeAsrManager:
             "real_room_id": self.real_room_id,
             "model": self.model,
             "last_error": self.last_error,
+            "session_generation": self.session_generation,
         }
+
+    def _new_generation(self):
+        self.generation_number += 1
+        self.session_generation = f"fixture-generation-{self.generation_number}"
+
+    async def publish_status(self):
+        await self.event_sink(
+            {"version": 1, "type": "status", "data": self.snapshot()}
+        )
 
     async def start(self, room_id, cookie=""):
         if self.state != "stopped":
@@ -41,18 +55,19 @@ class FakeAsrManager:
             }
         self.started_with = (room_id, cookie)
         self.room_id = room_id
+        self.real_room_id = None
+        self.last_error = None
+        self._new_generation()
         self.state = "starting"
-        await self.event_sink(
-            {"version": 1, "type": "status", "data": {"state": "starting"}}
-        )
+        await self.publish_status()
+        if self.publish_on_start:
+            await self.publish_transcript(1, "published during start")
         return {"ok": True, "state": "starting", "room_id": room_id}
 
     async def stop(self, reason="user_requested"):
         self.stop_reasons.append(reason)
         self.state = "stopped"
-        await self.event_sink(
-            {"version": 1, "type": "status", "data": {"state": "stopped"}}
-        )
+        await self.publish_status()
         return {"ok": True, "state": "stopped", "room_id": self.room_id}
 
     async def close(self):
@@ -60,6 +75,8 @@ class FakeAsrManager:
         return await self.stop("app_shutdown")
 
     async def publish_transcript(self, identifier, text="fixture subtitle"):
+        if self.session_generation is None:
+            self._new_generation()
         await self.event_sink(
             {
                 "version": 1,
@@ -71,6 +88,7 @@ class FakeAsrManager:
                     "end_ms": identifier * 1000 + 500,
                     "text": text,
                     "created_at": "2026-08-03T00:00:00Z",
+                    "session_generation": self.session_generation,
                 },
             }
         )
@@ -82,6 +100,8 @@ def fake_asr_manager(monkeypatch):
     app_module.app.state.asr_manager = fake
     app_module.app.state.asr_ws_clients = []
     app_module.app.state.asr_recent_events.clear()
+    app_module.app.state.asr_session_generation = None
+    app_module.app.state.asr_lifecycle_state = "stopped"
     monkeypatch.setattr(
         app_module.bot_engine,
         "get_config_dict",
@@ -99,7 +119,7 @@ def fake_asr_manager(monkeypatch):
 
 @pytest.fixture
 def client(fake_asr_manager):
-    with TestClient(app_module.app) as test_client:
+    with TestClient(app_module.app, base_url="http://127.0.0.1") as test_client:
         yield test_client
 
 
@@ -166,11 +186,65 @@ def test_asr_duplicate_start_maps_manager_error_without_starting_again(
     assert fake_asr_manager.started_with == (123456, "configured-cookie")
 
 
+@pytest.mark.parametrize("path", ["/api/asr/start", "/api/asr/stop"])
+def test_asr_state_changes_reject_foreign_browser_origins(
+    client, fake_asr_manager, path
+):
+    response = client.post(
+        path,
+        json={"room_id": 123456},
+        headers={"Origin": "https://foreign.example"},
+    )
+
+    assert response.status_code == 403
+    assert response.json() == {
+        "ok": False,
+        "error": "origin_forbidden",
+        "message": "ASR 控制仅允许本机同源页面访问",
+    }
+    assert fake_asr_manager.started_with is None
+    assert fake_asr_manager.stop_reasons == []
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Referer": "https://foreign.example/control"},
+        {"Host": "192.0.2.10"},
+    ],
+)
+def test_asr_state_changes_reject_cross_site_or_non_loopback_targets(
+    client, fake_asr_manager, headers
+):
+    response = client.post(
+        "/api/asr/start",
+        json={"room_id": 123456},
+        headers=headers,
+    )
+
+    assert response.status_code == 403
+    assert fake_asr_manager.started_with is None
+
+
+def test_asr_state_changes_allow_same_origin_and_originless_local_clients(
+    client, fake_asr_manager
+):
+    same_origin = client.post(
+        "/api/asr/start",
+        json={"room_id": 123456},
+        headers={"Origin": "http://127.0.0.1"},
+    )
+    assert same_origin.status_code == 200
+    assert client.post("/api/asr/stop").status_code == 200
+
+
 def test_asr_status_is_independent_from_bot_state(client, fake_asr_manager):
     app_module.app.state.bot_running = False
     fake_asr_manager.state = "running"
     fake_asr_manager.room_id = 123456
     fake_asr_manager.real_room_id = 654321
+    fake_asr_manager._new_generation()
 
     assert client.get("/api/asr/status").json() == {
         "ok": True,
@@ -180,6 +254,7 @@ def test_asr_status_is_independent_from_bot_state(client, fake_asr_manager):
         "real_room_id": 654321,
         "model": "turbo",
         "last_error": None,
+        "session_generation": "fixture-generation-1",
     }
 
 
@@ -220,6 +295,49 @@ def test_asr_stop_completes_manager_cleanup_and_clears_replay(
     assert list(app_module.app.state.asr_recent_events) == []
 
 
+def test_asr_start_does_not_erase_transcript_published_before_response(
+    client, fake_asr_manager
+):
+    fake_asr_manager.publish_on_start = True
+
+    response = client.post("/api/asr/start", json={"room_id": 123456})
+
+    assert response.status_code == 200
+    assert [event["data"]["text"] for event in app_module.app.state.asr_recent_events] == [
+        "published during start"
+    ]
+
+
+def test_asr_websocket_rejects_foreign_origin_before_accept(fake_asr_manager):
+    class ForeignWebSocket:
+        def __init__(self):
+            self.headers = Headers(
+                {"host": "127.0.0.1", "origin": "https://foreign.example"}
+            )
+            self.url = URL("ws://127.0.0.1/ws/asr")
+            self.accepted = False
+            self.close_code = None
+
+        async def accept(self):
+            self.accepted = True
+
+        async def close(self, code=1000):
+            self.close_code = code
+
+        async def send_json(self, _event):
+            return None
+
+        async def receive_text(self):
+            raise RuntimeError("fixture disconnect")
+
+    websocket = ForeignWebSocket()
+
+    asyncio.run(app_module.ws_asr(websocket))
+
+    assert websocket.accepted is False
+    assert websocket.close_code == 1008
+
+
 def test_asr_websocket_sends_current_status_before_last_100_transcripts(
     client, fake_asr_manager
 ):
@@ -228,7 +346,7 @@ def test_asr_websocket_sends_current_status_before_last_100_transcripts(
     for identifier in range(130):
         asyncio.run(fake_asr_manager.publish_transcript(identifier))
 
-    with client.websocket_connect("/ws/asr") as websocket:
+    with client.websocket_connect("ws://127.0.0.1/ws/asr") as websocket:
         status = websocket.receive_json()
         replay = [websocket.receive_json() for _ in range(100)]
 
@@ -251,6 +369,8 @@ def test_asr_websocket_delivers_event_published_during_initial_snapshot_once(
 
     class InjectingWebSocket:
         def __init__(self):
+            self.headers = Headers({"host": "127.0.0.1"})
+            self.url = URL("ws://127.0.0.1/ws/asr")
             self.messages = []
             self.injected = False
             self.live_delivery = asyncio.Event()
@@ -295,6 +415,8 @@ def test_asr_websocket_cancellation_during_initial_snapshot_unregisters_client(
 
     class BlockingWebSocket:
         def __init__(self):
+            self.headers = Headers({"host": "127.0.0.1"})
+            self.url = URL("ws://127.0.0.1/ws/asr")
             self.send_started = asyncio.Event()
             self.release_send = asyncio.Event()
 
@@ -323,11 +445,135 @@ def test_asr_websocket_cancellation_during_initial_snapshot_unregisters_client(
     asyncio.run(scenario())
 
 
+def test_asr_status_broadcast_preserves_rapid_error_then_stopped_snapshots(
+    fake_asr_manager,
+):
+    queued_client = app_module._AsrWsClient(object())
+    app_module.app.state.asr_ws_clients.append(queued_client)
+    generation = "captured-generation"
+    error = {
+        "code": "cuda_unavailable",
+        "message": "未检测到可用 NVIDIA CUDA 环境",
+        "retryable": False,
+    }
+    base = {
+        "ok": True,
+        "room_id": 123456,
+        "real_room_id": None,
+        "model": "turbo",
+        "session_generation": generation,
+    }
+
+    asyncio.run(
+        app_module._handle_asr_event(
+            {
+                "version": 1,
+                "type": "status",
+                "data": {**base, "running": True, "state": "error", "last_error": error},
+            }
+        )
+    )
+    asyncio.run(
+        app_module._handle_asr_event(
+            {
+                "version": 1,
+                "type": "status",
+                "data": {**base, "running": False, "state": "stopped", "last_error": error},
+            }
+        )
+    )
+
+    messages = []
+    while not queued_client.queue.empty():
+        messages.append(queued_client.queue.get_nowait())
+    statuses = [message["data"] for message in messages if message["type"] == "asr_status"]
+    assert [message["type"] for message in messages] == [
+        "asr_reset",
+        "asr_status",
+        "asr_status",
+    ]
+    assert [status["state"] for status in statuses] == ["error", "stopped"]
+    assert statuses[0]["running"] is True
+    assert statuses[1]["running"] is False
+    assert statuses[0]["last_error"] == statuses[1]["last_error"] == error
+    app_module.app.state.asr_ws_clients.clear()
+
+
+def test_two_clients_receive_generation_reset_and_reused_transcript_id(
+    fake_asr_manager,
+):
+    clients = [app_module._AsrWsClient(object()), app_module._AsrWsClient(object())]
+    app_module.app.state.asr_ws_clients[:] = clients
+
+    async def run_sessions():
+        await fake_asr_manager.start(123456)
+        first_generation = fake_asr_manager.session_generation
+        fake_asr_manager.state = "running"
+        await fake_asr_manager.publish_status()
+        await fake_asr_manager.publish_transcript(1, "first session")
+        await fake_asr_manager.stop()
+        await fake_asr_manager.start(123456)
+        second_generation = fake_asr_manager.session_generation
+        fake_asr_manager.state = "running"
+        await fake_asr_manager.publish_status()
+        await fake_asr_manager.publish_transcript(1, "second session")
+        return first_generation, second_generation
+
+    first_generation, second_generation = asyncio.run(run_sessions())
+
+    for queued_client in clients:
+        messages = []
+        while not queued_client.queue.empty():
+            messages.append(queued_client.queue.get_nowait())
+        resets = [
+            message["data"]["session_generation"]
+            for message in messages
+            if message["type"] == "asr_reset"
+        ]
+        transcripts = [
+            message["data"] for message in messages if message["type"] == "transcript"
+        ]
+        assert resets == [first_generation, second_generation]
+        assert [(item["session_generation"], item["id"]) for item in transcripts] == [
+            (first_generation, 1),
+            (second_generation, 1),
+        ]
+    assert [
+        event["data"]["text"] for event in app_module.app.state.asr_recent_events
+    ] == ["second session"]
+    app_module.app.state.asr_ws_clients.clear()
+
+
+def test_autonomous_terminal_status_clears_replay_without_http_stop(
+    fake_asr_manager,
+):
+    async def scenario():
+        await fake_asr_manager.start(123456)
+        fake_asr_manager.state = "running"
+        await fake_asr_manager.publish_status()
+        await fake_asr_manager.publish_transcript(1)
+        assert len(app_module.app.state.asr_recent_events) == 1
+        fake_asr_manager.state = "error"
+        fake_asr_manager.last_error = {
+            "code": "worker_exited",
+            "message": "语音工作进程意外退出",
+            "retryable": False,
+        }
+        await fake_asr_manager.publish_status()
+        fake_asr_manager.state = "stopped"
+        await fake_asr_manager.publish_status()
+
+    asyncio.run(scenario())
+
+    assert list(app_module.app.state.asr_recent_events) == []
+
+
 def test_asr_event_buffer_keeps_only_active_session_transcripts(
     client, fake_asr_manager
 ):
     fake_asr_manager.state = "running"
     fake_asr_manager.room_id = 123456
+    asyncio.run(fake_asr_manager.publish_status())
     asyncio.run(fake_asr_manager.publish_transcript(1))
     stale = {
         "version": 1,
@@ -343,9 +589,10 @@ def test_asr_event_buffer_keeps_only_active_session_transcripts(
     }
     asyncio.run(app_module._handle_asr_event(stale))
     fake_asr_manager.state = "stopped"
+    asyncio.run(fake_asr_manager.publish_status())
     asyncio.run(fake_asr_manager.publish_transcript(3))
 
-    assert [event["data"]["id"] for event in app_module.app.state.asr_recent_events] == [1]
+    assert list(app_module.app.state.asr_recent_events) == []
 
 
 def test_asr_event_buffer_retains_only_the_latest_200_transcripts(
@@ -381,7 +628,7 @@ def test_asr_client_queue_is_bounded_and_drops_oldest_event(
 
 
 def test_asr_failed_client_is_removed_without_delaying_other_clients(
-    client, fake_asr_manager
+    fake_asr_manager,
 ):
     fake_asr_manager.state = "running"
     fake_asr_manager.room_id = 123456
@@ -404,15 +651,27 @@ def test_asr_failed_client_is_removed_without_delaying_other_clients(
         failing.sender_task = asyncio.create_task(app_module._send_asr_events(failing))
         recording.sender_task = asyncio.create_task(app_module._send_asr_events(recording))
 
-        await fake_asr_manager.publish_transcript(7)
-        await asyncio.wait_for(failing.sender_task, timeout=1)
-        await asyncio.sleep(0)
+        try:
+            await fake_asr_manager.publish_transcript(7)
+            await asyncio.wait_for(failing.sender_task, timeout=1)
+            async with asyncio.timeout(1):
+                while not any(
+                    message.get("type") == "transcript"
+                    for message in recording.websocket.messages
+                ):
+                    await asyncio.sleep(0)
 
-        assert failing not in app_module.app.state.asr_ws_clients
-        assert recording.websocket.messages[-1]["data"]["id"] == 7
-        recording.sender_task.cancel()
-        await asyncio.gather(recording.sender_task, return_exceptions=True)
-        app_module.app.state.asr_ws_clients.clear()
+            assert failing not in app_module.app.state.asr_ws_clients
+            transcript = next(
+                message
+                for message in recording.websocket.messages
+                if message.get("type") == "transcript"
+            )
+            assert transcript["data"]["id"] == 7
+        finally:
+            await app_module._stop_asr_sender(recording)
+            assert recording.sender_task.done()
+            app_module.app.state.asr_ws_clients.clear()
 
     asyncio.run(scenario())
 

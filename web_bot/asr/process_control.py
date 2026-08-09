@@ -50,13 +50,19 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 argv = json.loads(sys.argv[1])
+owner_fd = int(sys.argv[2])
 anchor = None
 target = None
 group_id = None
 exit_code = 125
+owner_lost = threading.Event()
+cleanup_complete = threading.Event()
+cleanup_lock = threading.Lock()
+cleanup_started = False
 
 class LauncherTerminated(Exception):
     pass
@@ -72,6 +78,30 @@ def signal_group(requested_signal):
     except ProcessLookupError:
         pass
 
+def cleanup_group():
+    global cleanup_started
+    with cleanup_lock:
+        initiator = not cleanup_started
+        cleanup_started = True
+    if not initiator:
+        cleanup_complete.wait(1.0)
+        return
+    try:
+        signal_group(signal.SIGTERM)
+        time.sleep(0.2)
+        signal_group(signal.SIGKILL)
+    finally:
+        cleanup_complete.set()
+
+def watch_owner():
+    try:
+        while os.read(owner_fd, 4096):
+            pass
+    except OSError:
+        pass
+    owner_lost.set()
+    cleanup_group()
+
 signal.signal(signal.SIGTERM, terminate_launcher)
 
 try:
@@ -85,9 +115,11 @@ try:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        close_fds=True,
         preexec_fn=lambda: os.setpgid(0, 0),
     )
     group_id = anchor.pid
+    threading.Thread(target=watch_owner, name="asr-owner-watchdog", daemon=True).start()
     metadata = {
         "launcher_pid": os.getpid(),
         "anchor_pid": anchor.pid,
@@ -98,24 +130,29 @@ try:
     sys.stdout.buffer.flush()
     if os.read(sys.stdin.fileno(), 1) != b"\\0":
         raise EOFError("launcher acknowledgement missing")
+    if owner_lost.is_set():
+        raise EOFError("owner disappeared before target launch")
 
     target = subprocess.Popen(
         argv,
         stdin=sys.stdin.buffer,
         stdout=sys.stdout.buffer,
         stderr=sys.stderr.buffer,
+        close_fds=True,
         preexec_fn=lambda: os.setpgid(0, group_id),
     )
     exit_code = target.wait()
 finally:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    signal_group(signal.SIGTERM)
-    time.sleep(0.2)
-    signal_group(signal.SIGKILL)
+    cleanup_group()
     if target is not None and target.poll() is None:
         target.wait()
     if anchor is not None and anchor.poll() is None:
         anchor.wait()
+    try:
+        os.close(owner_fd)
+    except OSError:
+        pass
 
 raise SystemExit(exit_code)
 """
@@ -245,6 +282,7 @@ class ProcessTreeController:
         self._process_group_id: int | None = None
         self._posix_anchor_pid: int | None = None
         self._posix_session_id: int | None = None
+        self._posix_owner_write_fd: int | None = None
         self._job: _WindowsJob | None = None
         self._taskkill: asyncio.subprocess.Process | None = None
 
@@ -415,18 +453,28 @@ class ProcessTreeController:
         cwd: str | None,
         env: dict[str, str] | None,
     ) -> asyncio.subprocess.Process:
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-c",
-            _POSIX_LAUNCHER_CODE,
-            json.dumps(list(argv), ensure_ascii=False),
-            cwd=cwd,
-            env=env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
+        owner_read_fd, owner_write_fd = os.pipe()
+        self._posix_owner_write_fd = owner_write_fd
+        try:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                _POSIX_LAUNCHER_CODE,
+                json.dumps(list(argv), ensure_ascii=False),
+                str(owner_read_fd),
+                cwd=cwd,
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+                pass_fds=(owner_read_fd,),
+            )
+        except BaseException:
+            self._clear_state()
+            raise
+        finally:
+            os.close(owner_read_fd)
         self._process = process
         try:
             if process.stdout is None or process.stdin is None:
@@ -634,8 +682,16 @@ class ProcessTreeController:
         if self._job is not None:
             self._job.close()
             self._job = None
+        owner_write_fd = self._posix_owner_write_fd
+        if owner_write_fd is not None:
+            try:
+                os.close(owner_write_fd)
+            except OSError:
+                pass
+            self._posix_owner_write_fd = None
 
     def _clear_state(self) -> None:
+        self.close()
         self._process = None
         self._process_group_id = None
         self._posix_anchor_pid = None

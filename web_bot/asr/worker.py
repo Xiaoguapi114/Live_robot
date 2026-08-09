@@ -30,6 +30,18 @@ BACKPRESSURE_WARNING_SECONDS = 30.0
 RETRY_DELAYS = (1, 2, 4, 8, 15, 30)
 PROCESS_WAIT_SECONDS = 2.0
 _BROWSER_USER_AGENT = "Mozilla/5.0"
+_CUDA_UNAVAILABLE_MARKERS = (
+    "cublas64_",
+    "cudnn64_",
+    "libcublas",
+    "libcudnn",
+    "no cuda-capable device",
+    "cuda driver version is insufficient",
+    "cuda driver library cannot be found",
+    "cuda_error_no_device",
+    "failed to initialize cuda",
+    "cuda initialization error",
+)
 
 
 @dataclass(frozen=True)
@@ -163,8 +175,9 @@ def run_session(
             model = model_factory()
         except Exception as error:
             _diagnose_exception("model load failed", error)
-            _emit_error(emit, "model_load_failed", "语音模型加载失败", False)
-            stopped_reason = "model_load_failed"
+            code, message = _model_load_failure(error)
+            _emit_error(emit, code, message, False)
+            stopped_reason = code
             return
         if consume_control_error():
             return
@@ -263,7 +276,12 @@ def run_session(
                     if consume_control_error():
                         break
                     if first_audio.is_set() and not running_emitted:
-                        _emit_status(emit, "running", "正在监听直播语音")
+                        _emit_status(
+                            emit,
+                            "running",
+                            "正在监听直播语音",
+                            real_room_id=stream.real_room_id,
+                        )
                         running_emitted = True
                         reconnecting = False
                         retry_index = 0
@@ -295,7 +313,12 @@ def run_session(
                         continue
 
                     if not running_emitted:
-                        _emit_status(emit, "running", "正在监听直播语音")
+                        _emit_status(
+                            emit,
+                            "running",
+                            "正在监听直播语音",
+                            real_room_id=stream.real_room_id,
+                        )
                         running_emitted = True
                         reconnecting = False
                         retry_index = 0
@@ -478,6 +501,18 @@ def _resolution_failure(error: Exception) -> tuple[str, str]:
     return "stream_resolve_failed", "无法获取直播播放地址"
 
 
+def _model_load_failure(error: Exception) -> tuple[str, str]:
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        detail = f"{type(current).__name__}: {current}".lower()
+        if any(marker in detail for marker in _CUDA_UNAVAILABLE_MARKERS):
+            return "cuda_unavailable", "未检测到可用 NVIDIA CUDA 环境"
+        current = current.__cause__ or current.__context__
+    return "model_load_failed", "语音模型加载失败"
+
+
 def _drain_control_errors(control_errors: queue.Queue | None, emit) -> bool:
     found = False
     if control_errors is None:
@@ -491,8 +526,8 @@ def _drain_control_errors(control_errors: queue.Queue | None, emit) -> bool:
         found = True
 
 
-def _emit_status(emit, state: str, message: str) -> None:
-    emit(make_message("status", {"state": state, "message": message}))
+def _emit_status(emit, state: str, message: str, **extra: object) -> None:
+    emit(make_message("status", {"state": state, "message": message, **extra}))
 
 
 def _emit_error(emit, code: str, message: str, retryable: bool) -> None:

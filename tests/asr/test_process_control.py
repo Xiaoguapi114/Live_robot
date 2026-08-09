@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ from web_bot.asr.process_control import ProcessTreeController
 
 
 HELPER = Path(__file__).parents[1] / "helpers" / "spawn_process_tree.py"
+OWNER_HELPER = Path(__file__).parents[1] / "helpers" / "spawn_asr_owner.py"
 
 
 def process_exists(pid: int) -> bool:
@@ -51,6 +53,27 @@ def wait_until_gone(pid: int, timeout: float) -> bool:
             return True
         time.sleep(0.05)
     return not process_exists(pid)
+
+
+def process_is_live(pid: int) -> bool:
+    if os.name != "nt":
+        try:
+            stat_fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()
+        except (FileNotFoundError, OSError):
+            pass
+        else:
+            if len(stat_fields) > 2 and stat_fields[2] == "Z":
+                return False
+    return process_exists(pid)
+
+
+def wait_until_not_live(pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not process_is_live(pid):
+            return True
+        time.sleep(0.05)
+    return not process_is_live(pid)
 
 
 @pytest.mark.asyncio
@@ -112,6 +135,58 @@ async def test_terminate_does_not_affect_an_unrelated_process():
         if unrelated.returncode is None:
             unrelated.kill()
             await unrelated.wait()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX owner-liveness pipes are platform-specific")
+@pytest.mark.asyncio
+async def test_posix_owner_death_removes_launcher_worker_and_descendant():
+    owner = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(OWNER_HELPER),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    metadata = None
+    try:
+        assert owner.stdout is not None
+        line = await asyncio.wait_for(owner.stdout.readline(), timeout=10)
+        metadata = json.loads(line.decode())
+        assert metadata["owner"] == owner.pid
+        assert metadata["group"] == metadata["anchor"]
+        assert metadata["session"] == metadata["launcher"]
+        assert all(
+            process_is_live(metadata[name])
+            for name in ("launcher", "anchor", "worker", "descendant")
+        )
+
+        os.kill(owner.pid, signal.SIGKILL)
+        await asyncio.wait_for(owner.wait(), timeout=5)
+
+        assert all(
+            wait_until_not_live(metadata[name], timeout=5)
+            for name in ("launcher", "anchor", "worker", "descendant")
+        )
+    finally:
+        if owner.returncode is None:
+            owner.kill()
+            await owner.wait()
+        if metadata is not None:
+            group_id = metadata["group"]
+            anchor_pid = metadata["anchor"]
+            try:
+                group_is_owned = (
+                    os.getpgid(anchor_pid) == group_id
+                    and os.getsid(anchor_pid) == metadata["session"]
+                    and group_id != os.getpgrp()
+                )
+            except ProcessLookupError:
+                group_is_owned = False
+            if group_is_owned:
+                os.killpg(group_id, signal.SIGKILL)
+            launcher_pid = metadata["launcher"]
+            if process_is_live(launcher_pid):
+                os.kill(launcher_pid, signal.SIGKILL)
 
 
 class FakeProcess:
@@ -196,6 +271,9 @@ async def test_posix_spawn_starts_a_new_session(monkeypatch):
         process_control._POSIX_LAUNCHER_CODE,
     )
     assert json.loads(spawned[0][0][3]) == ["worker", "--flag"]
+    owner_read_fd = int(spawned[0][0][4])
+    assert spawned[0][1]["pass_fds"] == (owner_read_fd,)
+    assert controller._posix_owner_write_fd is not None
     assert spawned[0][1] == {
         "cwd": "working-dir",
         "env": {"A": "B"},
@@ -203,8 +281,10 @@ async def test_posix_spawn_starts_a_new_session(monkeypatch):
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
         "start_new_session": True,
+        "pass_fds": (owner_read_fd,),
     }
     assert pipe_events == [("write", b"\0"), ("drain", None)]
+    controller.close()
 
 
 @pytest.mark.asyncio

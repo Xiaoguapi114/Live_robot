@@ -8,12 +8,14 @@ import base64
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import ipaddress
 import json
 import os
 import random
 import re
 import time
 from typing import Optional
+from urllib.parse import urlsplit
 
 import requests
 from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
@@ -30,6 +32,7 @@ ASR_WS_QUEUE_MAXSIZE = 64
 ASR_WS_SEND_TIMEOUT_SECONDS = 0.5
 ASR_RECENT_EVENT_LIMIT = 200
 ASR_REPLAY_EVENT_LIMIT = 100
+_ASR_WS_STOP = object()
 _BILIBILI_ROOM_URL = re.compile(
     r"^https?://(?:www\.)?live\.bilibili\.com/(?:blanc/)?(\d+)(?:[/?#].*)?$",
     flags=re.IGNORECASE,
@@ -81,8 +84,18 @@ def _safe_last_error(value: object) -> Optional[dict]:
     }
 
 
-def _asr_status_snapshot() -> dict:
-    snapshot = app.state.asr_manager.snapshot()
+def _safe_session_generation(value: object) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    generation = _safe_text(value, 100)
+    if not generation or re.fullmatch(r"[A-Za-z0-9_-]+", generation) is None:
+        return None
+    return generation
+
+
+def _sanitize_asr_status(snapshot: object) -> dict:
+    if not isinstance(snapshot, dict):
+        snapshot = {}
     room_id = snapshot.get("room_id")
     real_room_id = snapshot.get("real_room_id")
     return {
@@ -97,7 +110,14 @@ def _asr_status_snapshot() -> dict:
         ),
         "model": _safe_text(snapshot.get("model"), 100) or "turbo",
         "last_error": _safe_last_error(snapshot.get("last_error")),
+        "session_generation": _safe_session_generation(
+            snapshot.get("session_generation")
+        ),
     }
+
+
+def _asr_status_snapshot() -> dict:
+    return _sanitize_asr_status(app.state.asr_manager.snapshot())
 
 
 def _public_asr_event(event: object) -> Optional[dict]:
@@ -106,7 +126,7 @@ def _public_asr_event(event: object) -> Optional[dict]:
     event_type = event.get("type")
     data = event["data"]
     if event_type in {"status", "asr_status"}:
-        return {"type": "asr_status", "data": _asr_status_snapshot()}
+        return {"type": "asr_status", "data": _sanitize_asr_status(data)}
     if event_type == "asr_system":
         return {
             "type": "asr_system",
@@ -114,6 +134,9 @@ def _public_asr_event(event: object) -> Optional[dict]:
                 "code": _safe_text(data.get("code"), 100) or "asr_notice",
                 "message": _safe_text(data.get("message"), 500),
                 "retryable": bool(data.get("retryable", False)),
+                "session_generation": _safe_session_generation(
+                    data.get("session_generation")
+                ),
             },
         }
     if event_type != "transcript":
@@ -123,6 +146,7 @@ def _public_asr_event(event: object) -> Optional[dict]:
     room_id = data.get("room_id")
     start_ms = data.get("start_ms")
     end_ms = data.get("end_ms")
+    session_generation = _safe_session_generation(data.get("session_generation"))
     if not (
         (isinstance(identifier, str) or type(identifier) is int)
         and type(room_id) is int
@@ -133,6 +157,7 @@ def _public_asr_event(event: object) -> Optional[dict]:
         and end_ms >= start_ms
         and isinstance(data.get("text"), str)
         and isinstance(data.get("created_at"), str)
+        and session_generation is not None
     ):
         return None
     return {
@@ -144,6 +169,7 @@ def _public_asr_event(event: object) -> Optional[dict]:
             "end_ms": end_ms,
             "text": _safe_text(data["text"], 8192),
             "created_at": _safe_text(data["created_at"], 200),
+            "session_generation": session_generation,
         },
     }
 
@@ -153,13 +179,39 @@ async def _handle_asr_event(event: dict) -> None:
     if public_event is None:
         return
 
-    if public_event["type"] == "transcript":
-        snapshot = _asr_status_snapshot()
-        transcript_room_id = public_event["data"]["room_id"]
-        if snapshot["running"] and transcript_room_id == snapshot["room_id"]:
-            app.state.asr_recent_events.append(public_event)
+    event_type = public_event["type"]
+    data = public_event["data"]
+    generation = data.get("session_generation")
+    outgoing = []
+    if generation is not None and generation != app.state.asr_session_generation:
+        app.state.asr_session_generation = generation
+        app.state.asr_lifecycle_state = "starting"
+        app.state.asr_recent_events.clear()
+        outgoing.append(
+            {
+                "type": "asr_reset",
+                "data": {"session_generation": generation},
+            }
+        )
+
+    if event_type == "asr_status":
+        if generation is not None and generation != app.state.asr_session_generation:
+            return
+        app.state.asr_lifecycle_state = data["state"]
+        if data["state"] == "stopped":
+            app.state.asr_recent_events.clear()
+    elif event_type == "transcript":
+        if (
+            generation is None
+            or generation != app.state.asr_session_generation
+            or app.state.asr_lifecycle_state == "stopped"
+        ):
+            return
+        app.state.asr_recent_events.append(public_event)
 
     for client in list(app.state.asr_ws_clients):
+        for reset_event in outgoing:
+            _enqueue_asr_event(client, reset_event)
         _enqueue_asr_event(client, public_event)
 
 
@@ -168,6 +220,8 @@ async def _send_asr_events(client: _AsrWsClient) -> None:
         while True:
             event = await client.queue.get()
             try:
+                if event is _ASR_WS_STOP:
+                    return
                 await asyncio.wait_for(
                     client.websocket.send_json(event),
                     timeout=ASR_WS_SEND_TIMEOUT_SECONDS,
@@ -180,6 +234,31 @@ async def _send_asr_events(client: _AsrWsClient) -> None:
         pass
     finally:
         _remove_asr_client(client)
+
+
+async def _stop_asr_sender(client: _AsrWsClient) -> None:
+    task = client.sender_task
+    if task is None:
+        return
+
+    while True:
+        try:
+            client.queue.get_nowait()
+            client.queue.task_done()
+        except asyncio.QueueEmpty:
+            break
+    client.queue.put_nowait(_ASR_WS_STOP)
+
+    timeout = ASR_WS_SEND_TIMEOUT_SECONDS + 0.25
+    done, _ = await asyncio.wait({task}, timeout=timeout)
+    if not done:
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    for finished in done:
+        try:
+            finished.result()
+        except BaseException:
+            pass
 
 
 @asynccontextmanager
@@ -213,6 +292,8 @@ app.state.ws_clients = []
 app.state.qr_sessions = {}
 app.state.asr_ws_clients = []
 app.state.asr_recent_events = deque(maxlen=ASR_RECENT_EVENT_LIMIT)
+app.state.asr_session_generation = None
+app.state.asr_lifecycle_state = "stopped"
 app.state.asr_manager = AsrManager(_handle_asr_event)
 
 UA = (
@@ -567,6 +648,65 @@ def _normalize_asr_room_id(value: object) -> int:
     return room_id
 
 
+def _is_loopback_host(host: Optional[str]) -> bool:
+    if not host:
+        return False
+    normalized = host.lower().rstrip(".")
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _origin_tuple(value: str, allow_path: bool = False) -> Optional[tuple[str, str, int]]:
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except (TypeError, ValueError):
+        return None
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname.lower().rstrip(".") if parsed.hostname else ""
+    if (
+        scheme not in {"http", "https"}
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or (not allow_path and parsed.path not in {"", "/"})
+        or (not allow_path and (parsed.query or parsed.fragment))
+    ):
+        return None
+    return scheme, host, port or (443 if scheme == "https" else 80)
+
+
+def _asr_request_allowed(request: object) -> bool:
+    url = getattr(request, "url", None)
+    headers = getattr(request, "headers", {})
+    host = getattr(url, "hostname", None)
+    if not _is_loopback_host(host):
+        return False
+    scheme = str(getattr(url, "scheme", "")).lower()
+    if scheme == "ws":
+        scheme = "http"
+    elif scheme == "wss":
+        scheme = "https"
+    if scheme not in {"http", "https"}:
+        return False
+    port = getattr(url, "port", None) or (443 if scheme == "https" else 80)
+    expected = (scheme, str(host).lower().rstrip("."), port)
+
+    origin = headers.get("origin")
+    if origin is not None:
+        return _origin_tuple(origin) == expected
+    if str(headers.get("sec-fetch-site", "")).lower() == "cross-site":
+        return False
+    referer = headers.get("referer")
+    if referer is not None:
+        return _origin_tuple(referer, allow_path=True) == expected
+    return True
+
+
 def _asr_error(status_code: int, code: str, message: str, **extra: object):
     return JSONResponse(
         status_code=status_code,
@@ -575,7 +715,13 @@ def _asr_error(status_code: int, code: str, message: str, **extra: object):
 
 
 @app.post("/api/asr/start")
-async def start_asr(req: dict):
+async def start_asr(request: Request, req: dict):
+    if not _asr_request_allowed(request):
+        return _asr_error(
+            403,
+            "origin_forbidden",
+            "ASR 控制仅允许本机同源页面访问",
+        )
     config = bot_engine.get_config_dict()
     if not isinstance(config, dict):
         config = {}
@@ -595,7 +741,6 @@ async def start_asr(req: dict):
         return _asr_error(500, "worker_start_failed", "语音工作进程启动失败")
 
     if result.get("ok") is True:
-        app.state.asr_recent_events.clear()
         return {
             "ok": True,
             "state": _safe_text(result.get("state"), 100) or "starting",
@@ -627,7 +772,13 @@ async def start_asr(req: dict):
 
 
 @app.post("/api/asr/stop")
-async def stop_asr():
+async def stop_asr(request: Request):
+    if not _asr_request_allowed(request):
+        return _asr_error(
+            403,
+            "origin_forbidden",
+            "ASR 控制仅允许本机同源页面访问",
+        )
     try:
         result = await app.state.asr_manager.stop("user_requested")
     except Exception:
@@ -651,6 +802,9 @@ async def asr_status():
 
 @app.websocket("/ws/asr")
 async def ws_asr(ws: WebSocket):
+    if not _asr_request_allowed(ws):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     client = _AsrWsClient(ws)
     initial_events = [
@@ -679,9 +833,7 @@ async def ws_asr(ws: WebSocket):
             pass
     finally:
         _remove_asr_client(client)
-        if client.sender_task is not None:
-            client.sender_task.cancel()
-            await asyncio.gather(client.sender_task, return_exceptions=True)
+        await _stop_asr_sender(client)
 
 
 # ======================== 机器人控制 ========================

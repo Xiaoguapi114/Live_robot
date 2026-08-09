@@ -216,6 +216,7 @@ def test_run_session_loads_once_and_transcribes_normalized_pcm(capsys):
         ("transcript", None),
         ("stopped", None),
     ]
+    assert emitted[2]["data"]["real_room_id"] == 456
     assert emitted[3]["data"]["text"] == "你好世界"
     assert emitted[3]["data"]["room_id"] == 123
     assert process.terminated and process.waited
@@ -443,6 +444,36 @@ def test_stop_during_model_load_does_not_connect_or_resolve():
         ("status", "loading_model"),
         ("stopped", None),
     ]
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_code"),
+    [
+        (RuntimeError("Library libcudnn.so.9 is not found or cannot be loaded"), "cuda_unavailable"),
+        (RuntimeError("CUDA out of memory while allocating model weights"), "model_load_failed"),
+        (ValueError("model cache is corrupt"), "model_load_failed"),
+    ],
+)
+def test_model_load_failures_have_actionable_redacted_classification(
+    failure, expected_code, capsys
+):
+    emitted = []
+
+    def fail_model_load():
+        raise failure
+
+    run_session(
+        {"room_id": 123, "cookie": ""},
+        threading.Event(),
+        emitted.append,
+        model_factory=fail_model_load,
+    )
+
+    errors = [message for message in emitted if message["type"] == "error"]
+    assert [message["data"]["code"] for message in errors] == [expected_code]
+    assert emitted[-1]["data"]["reason"] == expected_code
+    rendered = repr(emitted) + capsys.readouterr().err
+    assert str(failure) not in rendered
 
 
 def test_malformed_post_start_control_sets_protocol_error_terminal_reason():

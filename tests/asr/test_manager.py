@@ -125,7 +125,8 @@ async def test_manager_start_receives_events_and_stop_is_complete():
     stopped = await manager.stop()
 
     assert stopped == {"ok": True, "state": "stopped", "room_id": 123456}
-    assert manager.snapshot() == {
+    snapshot = manager.snapshot()
+    assert snapshot == {
         "ok": True,
         "running": False,
         "state": "stopped",
@@ -133,7 +134,10 @@ async def test_manager_start_receives_events_and_stop_is_complete():
         "real_room_id": None,
         "model": "turbo",
         "last_error": None,
+        "session_generation": snapshot["session_generation"],
     }
+    assert isinstance(snapshot["session_generation"], str)
+    assert len(snapshot["session_generation"]) == 32
     assert child is not None and child.returncode == 0
 
 
@@ -202,6 +206,69 @@ async def test_worker_crash_records_safe_error_and_reaps_child():
     }
     assert child.returncode == 3
     assert "must-not-leak" not in repr(snapshot) + repr(events)
+
+
+@pytest.mark.asyncio
+async def test_rapid_error_then_stop_delivers_point_in_time_status_snapshots():
+    events = []
+
+    async def sink(event):
+        events.append(event)
+
+    manager = AsrManager(sink, worker_argv=worker_argv("crash"))
+    await manager.start(123456)
+    await wait_for_state(manager, "stopped")
+    await wait_for(lambda: manager._session_id is None)
+
+    statuses = [event["data"] for event in events if event["type"] == "status"]
+    assert [status["state"] for status in statuses] == ["starting", "error", "stopped"]
+    assert len({status["session_generation"] for status in statuses}) == 1
+    assert statuses[0]["last_error"] is None
+    assert statuses[1]["last_error"] == {
+        "code": "fake_worker_crash",
+        "message": "测试工作进程异常退出",
+        "retryable": False,
+    }
+    assert statuses[2]["last_error"] == statuses[1]["last_error"]
+    assert statuses[2]["running"] is False
+    assert all(
+        set(status)
+        == {
+            "ok",
+            "running",
+            "state",
+            "room_id",
+            "real_room_id",
+            "model",
+            "last_error",
+            "session_generation",
+        }
+        for status in statuses
+    )
+
+
+@pytest.mark.asyncio
+async def test_unrequested_clean_worker_exit_records_worker_exited():
+    events = []
+
+    async def sink(event):
+        events.append(event)
+
+    manager = AsrManager(sink, worker_argv=worker_argv("clean-exit"))
+    await manager.start(123456)
+    await wait_for_state(manager, "stopped")
+    await wait_for(lambda: manager._session_id is None)
+
+    expected = {
+        "code": "worker_exited",
+        "message": "语音工作进程意外退出",
+        "retryable": False,
+    }
+    assert manager.snapshot()["last_error"] == expected
+    statuses = [event["data"] for event in events if event["type"] == "status"]
+    assert [status["state"] for status in statuses] == ["starting", "error", "stopped"]
+    assert statuses[-2]["last_error"] == expected
+    assert statuses[-1]["last_error"] == expected
 
 
 @pytest.mark.asyncio
@@ -620,6 +687,7 @@ def test_snapshot_has_fixed_non_secret_shape():
         "real_room_id",
         "model",
         "last_error",
+        "session_generation",
     }
     assert "argv" not in repr(snapshot).lower()
     assert "secret-argv" not in repr(snapshot)

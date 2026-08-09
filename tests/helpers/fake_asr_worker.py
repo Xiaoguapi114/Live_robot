@@ -27,6 +27,7 @@ def main() -> int:
         choices=(
             "normal",
             "crash",
+            "clean-exit",
             "malformed",
             "stderr-secret",
             "ignore-stop",
@@ -50,6 +51,9 @@ def main() -> int:
             },
         )
         return 3
+
+    if args.mode == "clean-exit":
+        return 0
 
     if args.mode == "malformed":
         sys.stdout.buffer.write(b"not-json\n")

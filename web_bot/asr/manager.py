@@ -39,6 +39,7 @@ _URL_PATTERN = re.compile(r"(?i)\bhttps?://[^\s]+")
 @dataclass
 class _Session:
     session_id: str
+    public_generation: str
     controller: ProcessTreeController
     process: asyncio.subprocess.Process
     events: asyncio.Queue[dict | None] = field(
@@ -79,6 +80,7 @@ class AsrManager:
         self._real_room_id: int | None = None
         self._model = "turbo"
         self._last_error: dict | None = None
+        self._session_generation: str | None = None
 
     @property
     def _session_id(self) -> str | None:
@@ -103,6 +105,7 @@ class AsrManager:
             "real_room_id": self._real_room_id,
             "model": self._model,
             "last_error": copy.deepcopy(self._last_error),
+            "session_generation": self._session_generation,
         }
 
     async def start(self, room_id: int, cookie: str = "") -> dict:
@@ -157,16 +160,18 @@ class AsrManager:
                 )
                 raise RuntimeError("ASR worker pipes are unavailable")
 
-            session = _Session(uuid4().hex, controller, process)
+            session = _Session(uuid4().hex, uuid4().hex, controller, process)
             self._session = session
             self._state = "starting"
             self._room_id = room_id
             self._real_room_id = None
             self._last_error = None
+            self._session_generation = session.public_generation
 
             session.dispatcher_task = asyncio.create_task(
                 self._dispatch_events(session), name="asr-event-dispatcher"
             )
+            self._queue_event(session, self._status_event())
             session.stdout_task = asyncio.create_task(
                 self._read_stdout(session), name="asr-stdout-reader"
             )
@@ -213,7 +218,7 @@ class AsrManager:
             session.stop_requested = True
             if self._is_active(session) and self._state != "stopped":
                 self._state = "stopping"
-                self._queue_event(session, self._status_event("stopping"))
+                self._queue_event(session, self._status_event())
 
             try:
                 process = session.process
@@ -317,10 +322,10 @@ class AsrManager:
         await self._await_tasks((session.stdout_task, session.stderr_task))
         if not self._is_active(session):
             return
-        if return_code != 0 and self._last_error is None:
+        if self._last_error is None:
             self._set_error(
                 session,
-                self._safe_error("worker_crashed", "语音工作进程异常退出"),
+                self._safe_error("worker_exited", "语音工作进程意外退出"),
             )
         if not await self._terminate_controller(session, grace_seconds=0.0):
             return
@@ -346,11 +351,7 @@ class AsrManager:
             model = data.get("model")
             if isinstance(model, str) and model:
                 self._model = self._sanitize_string(model, 100)
-            safe_data = {"state": state}
-            message_text = data.get("message")
-            if isinstance(message_text, str):
-                safe_data["message"] = self._sanitize_string(message_text, 500)
-            self._queue_event(session, make_message("status", safe_data))
+            self._queue_event(session, self._status_event())
             return
 
         if message_type == "transcript":
@@ -364,6 +365,7 @@ class AsrManager:
                 "end_ms": data["end_ms"],
                 "text": self._sanitize_string(data["text"], MAX_EXTERNAL_STRING),
                 "created_at": self._sanitize_string(data["created_at"], 200),
+                "session_generation": session.public_generation,
             }
             self._queue_event(session, make_message("transcript", safe_data))
             return
@@ -374,6 +376,7 @@ class AsrManager:
                 for key, value in data.items()
                 if key in {"code", "message", "retryable"}
             }
+            safe_data["session_generation"] = session.public_generation
             self._queue_event(session, make_message("asr_system", safe_data))
             return
 
@@ -407,7 +410,7 @@ class AsrManager:
         self._state = "error"
         self._queue_event(
             session,
-            self._status_event("error", last_error=copy.deepcopy(self._last_error)),
+            self._status_event(),
         )
 
     @staticmethod
@@ -470,8 +473,8 @@ class AsrManager:
             return value
         return "[REDACTED]"
 
-    def _status_event(self, state: str, **extra: object) -> dict:
-        return make_message("status", {"state": state, **extra})
+    def _status_event(self) -> dict:
+        return make_message("status", self.snapshot())
 
     def _queue_event(self, session: _Session, event: dict | None) -> None:
         if not self._is_active(session):
@@ -582,7 +585,7 @@ class AsrManager:
         if not self._is_active(session):
             return
         self._state = "stopped"
-        self._queue_event(session, self._status_event("stopped"))
+        self._queue_event(session, self._status_event())
         self._queue_event(session, None)
         await self._await_tasks((session.dispatcher_task,))
         if self._is_active(session):

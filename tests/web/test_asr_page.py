@@ -25,6 +25,9 @@ class FakeAsrManager:
         self.real_room_id = None
         self.model = "turbo"
         self.last_error = None
+        self.session_generation = None
+        self.generation_number = 0
+        self.process_running = False
         self.started_with = None
         self.stop_reasons = []
         self.stop_completion = None
@@ -32,35 +35,48 @@ class FakeAsrManager:
     def snapshot(self):
         return {
             "ok": True,
-            "running": self.state not in {"stopped", "error"},
+            "running": self.process_running,
             "state": self.state,
             "room_id": self.room_id,
             "real_room_id": self.real_room_id,
             "model": self.model,
             "last_error": self.last_error,
+            "session_generation": self.session_generation,
         }
+
+    async def publish_status(self):
+        await self.event_sink(
+            {"version": 1, "type": "status", "data": self.snapshot()}
+        )
 
     async def start(self, room_id, _cookie=""):
         self.loop = asyncio.get_running_loop()
         self.started_with = room_id
         self.room_id = room_id
+        self.real_room_id = None
+        self.last_error = None
+        self.generation_number += 1
+        self.session_generation = f"browser-generation-{self.generation_number}"
+        self.process_running = True
         self.state = "starting"
-        await self.event_sink({"version": 1, "type": "status", "data": {"state": "starting"}})
+        await self.publish_status()
         return {"ok": True, "state": "starting", "room_id": room_id}
 
     async def stop(self, reason="user_requested"):
         self.stop_reasons.append(reason)
         self.state = "stopping"
-        await self.event_sink({"version": 1, "type": "status", "data": {"state": "stopping"}})
+        await self.publish_status()
         self.stop_completion = asyncio.Event()
         await self.stop_completion.wait()
         self.state = "stopped"
-        await self.event_sink({"version": 1, "type": "status", "data": {"state": "stopped"}})
+        self.process_running = False
+        await self.publish_status()
         return {"ok": True, "state": "stopped", "room_id": self.room_id}
 
     async def close(self):
         self.state = "stopped"
-        await self.event_sink({"version": 1, "type": "status", "data": {"state": "stopped"}})
+        self.process_running = False
+        await self.publish_status()
         return {"ok": True, "state": "stopped", "room_id": self.room_id}
 
     async def publish_transcript(self, identifier, text="fixture subtitle"):
@@ -75,6 +91,7 @@ class FakeAsrManager:
                     "end_ms": identifier * 1000 + 500,
                     "text": text,
                     "created_at": "2026-08-03T00:00:00Z",
+                    "session_generation": self.session_generation,
                 },
             }
         )
@@ -93,10 +110,15 @@ class FakeAsrManager:
         assert self.loop is not None
         asyncio.run_coroutine_threadsafe(publish_batch(), self.loop).result(timeout=2)
 
-    def set_state_on_server(self, state):
+    def set_state_on_server(self, state, last_error=None):
         async def set_state():
             self.state = state
-            await self.event_sink({"version": 1, "type": "status", "data": {"state": state}})
+            self.last_error = last_error
+            if state == "stopped":
+                self.process_running = False
+            elif state != "stopped":
+                self.process_running = True
+            await self.publish_status()
 
         assert self.loop is not None
         asyncio.run_coroutine_threadsafe(set_state(), self.loop).result(timeout=2)
@@ -125,6 +147,8 @@ def fake_asr_manager(monkeypatch):
     app_module.app.state.asr_manager = fake
     app_module.app.state.asr_ws_clients = []
     app_module.app.state.asr_recent_events.clear()
+    app_module.app.state.asr_session_generation = None
+    app_module.app.state.asr_lifecycle_state = "stopped"
     monkeypatch.setattr(
         app_module.bot_engine,
         "get_config_dict",
@@ -135,7 +159,7 @@ def fake_asr_manager(monkeypatch):
 
 @pytest.fixture
 def client(fake_asr_manager):
-    with TestClient(app_module.app) as test_client:
+    with TestClient(app_module.app, base_url="http://127.0.0.1") as test_client:
         yield test_client
 
 
@@ -179,6 +203,10 @@ def test_index_exposes_independent_asr_controls(client):
     assert soup.select_one("#btn-asr-start").get_text(strip=True) == "启动监听"
     assert soup.select_one("#btn-asr-stop").get_text(strip=True) == "停止监听"
     assert soup.select_one("#subtitle-container").get("aria-live") == "polite"
+    stylesheet = soup.select_one('link[href^="/static/css/style.css?"]')["href"]
+    script = soup.select_one('script[src^="/static/js/app.js?"]')["src"]
+    assert stylesheet.endswith("?v=20260803-asr-hardening")
+    assert script.endswith("?v=20260803-asr-hardening")
 
 
 def test_asr_javascript_stays_isolated_and_uses_safe_subtitle_nodes():
@@ -253,4 +281,112 @@ def test_asr_subtitle_page_controls_stream_bound_and_xss_safe(live_server):
         expect(page.locator("#btn-asr-stop")).to_be_disabled()
         fake.complete_stop_on_server()
         expect(page.locator("#asr-status")).to_have_text("未启动")
+        browser.close()
+
+
+def test_asr_page_renders_every_lifecycle_state_and_terminal_error(live_server):
+    base_url, fake = live_server
+    error = {
+        "code": "cuda_unavailable",
+        "message": "未检测到可用 NVIDIA CUDA 环境",
+        "retryable": False,
+    }
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.goto(base_url)
+        page.get_by_role("button", name="语音字幕").click()
+        page.locator("#asr-room").fill("123456")
+        page.get_by_role("button", name="启动监听").click()
+        expect(page.locator("#asr-status")).to_have_text("启动中...")
+
+        for state, label in (
+            ("loading_model", "加载模型..."),
+            ("connecting", "连接直播..."),
+            ("running", re.compile("监听中")),
+            ("reconnecting", "重连中..."),
+        ):
+            fake.set_state_on_server(state)
+            expect(page.locator("#asr-status")).to_have_text(label)
+
+        fake.set_state_on_server("error", error)
+        expect(page.locator("#asr-status")).to_have_text(
+            "错误 · 未检测到可用 NVIDIA CUDA 环境"
+        )
+        expect(page.locator("#btn-asr-stop")).to_be_visible()
+        fake.set_state_on_server("stopped", error)
+        expect(page.locator("#asr-status")).to_have_text(
+            "错误 · 未检测到可用 NVIDIA CUDA 环境"
+        )
+        expect(page.locator("#btn-asr-start")).to_be_visible()
+        browser.close()
+
+
+def test_two_open_pages_accept_reused_transcript_id_after_generation_reset(live_server):
+    base_url, fake = live_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        first = browser.new_page()
+        second = browser.new_page()
+        for page in (first, second):
+            page.goto(base_url)
+            page.get_by_role("button", name="语音字幕").click()
+
+        first.locator("#asr-room").fill("123456")
+        first.get_by_role("button", name="启动监听").click()
+        fake.set_state_on_server("running")
+        fake.publish_transcript_to_server(1, "first generation subtitle")
+        for page in (first, second):
+            expect(page.locator("#subtitle-container .subtitle-line")).to_have_count(1)
+            expect(page.locator("#subtitle-container")).to_contain_text(
+                "first generation subtitle"
+            )
+
+        fake.set_state_on_server("stopped")
+        first.get_by_role("button", name="启动监听").click()
+        fake.set_state_on_server("running")
+        fake.publish_transcript_to_server(1, "second generation subtitle")
+
+        for page in (first, second):
+            expect(page.locator("#subtitle-container .subtitle-line")).to_have_count(1)
+            expect(page.locator("#subtitle-container")).to_contain_text(
+                "second generation subtitle"
+            )
+            expect(page.locator("#subtitle-container")).not_to_contain_text(
+                "first generation subtitle"
+            )
+        browser.close()
+
+
+def test_asr_websocket_reconnect_uses_capped_backoff_and_one_pending_timer(live_server):
+    base_url, fake = live_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.goto(base_url)
+        page.get_by_role("button", name="语音字幕").click()
+
+        assert page.evaluate(
+            "Array.from({length: 8}, (_, attempt) => asrReconnectDelay(attempt))"
+        ) == [1000, 2000, 4000, 8000, 15000, 30000, 30000, 30000]
+
+        page.locator("#asr-room").fill("123456")
+        page.get_by_role("button", name="启动监听").click()
+        expect(page.locator("#asr-status")).to_have_text("启动中...")
+        page.evaluate("asrReconnectAttempt = 4")
+        fake.set_state_on_server("running")
+        page.wait_for_function("asrReconnectAttempt === 0")
+
+        page.evaluate("asrReconnectAttempt = 4")
+        fake.close_asr_sockets_on_server()
+        page.wait_for_function("asrReconnectTimer !== null")
+        assert page.evaluate(
+            """
+            () => {
+              const pending = asrReconnectTimer;
+              connectAsrWS();
+              return pending === asrReconnectTimer;
+            }
+            """
+        )
         browser.close()

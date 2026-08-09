@@ -571,6 +571,16 @@ body.has-anime-bg .ambient-layer::before { opacity: 0.96; }
   border-color: rgba(48,214,163,0.48);
   background: rgba(48,214,163,0.18);
 }
+.badge.reconnecting {
+  color: #fff2cc;
+  border-color: rgba(255,190,92,0.55);
+  background: rgba(255,190,92,0.18);
+}
+.badge.error {
+  color: var(--red-soft);
+  border-color: rgba(255,99,118,0.55);
+  background: rgba(255,99,118,0.18);
+}
 
 /* Cards */
 .card {
