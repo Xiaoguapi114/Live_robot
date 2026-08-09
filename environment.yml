@@ -1,0 +1,26 @@
+name: live-robot-asr
+channels:
+  - nvidia
+  - conda-forge
+dependencies:
+  - python=3.11.15
+  - ffmpeg=7.1.1
+  - cuda-libraries=12.4.1
+  - cudnn=9.14.0.64
+  - pip
+  - pip:
+      - fastapi==0.141.1
+      - uvicorn[standard]==0.52.1
+      - requests==2.34.2
+      - websockets==15.0.1
+      - openai==1.109.1
+      - jinja2==3.1.6
+      - numpy==2.4.6
+      - faster-whisper==1.2.1
+      - ctranslate2==4.8.1
+      - pytest==8.4.2
+      - pytest-asyncio==0.26.0
+      - httpx==0.27.2
+      - playwright==1.48.0
+      - beautifulsoup4==4.15.0
+      - pyyaml==6.0.3

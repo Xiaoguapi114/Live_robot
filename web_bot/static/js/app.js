@@ -33,6 +33,12 @@ const PAGE_MOOD = {
     soft: 'rgba(67,217,255,0.18)',
     fallback: 'linear-gradient(135deg, rgba(88,230,185,0.22), rgba(67,217,255,0.16))',
   },
+  asr: {
+    tag: 'waifu',
+    accent: '#ff8d70',
+    soft: 'rgba(255,209,102,0.16)',
+    fallback: 'linear-gradient(135deg, rgba(255,141,112,0.22), rgba(255,209,102,0.16))',
+  },
 };
 
 const animeImageCache = {};
@@ -235,6 +241,10 @@ function switchPage(page) {
 
   if (page === 'basic' || page === 'persona' || page === 'advanced') loadConfig();
   if (page === 'monitor') updateMonitorButtons();
+  if (page === 'asr') {
+    updateAsrControls();
+    connectAsrWS();
+  }
 }
 
 
@@ -369,7 +379,8 @@ const CONFIG_KEYS = [
   'chat_memory_dir', 'max_chat_memory_lines_for_prompt',
   'max_chat_memory_chars_for_prompt',
   'min_reply_chars', 'max_reply_chars',
-  'bot_name', 'bot_mention_names', 'ignored_keywords'
+  'bot_name', 'bot_mention_names', 'ignored_keywords',
+  'enable_voice_mention_reply', 'voice_reply_min_gap_sec'
 ];
 
 let configLoaded = false;
@@ -590,7 +601,9 @@ function getFormConfig() {
     const el = document.getElementById('cfg-' + key);
     if (!el) continue;
     let val = el.value;
-    if (key === 'room_id') {
+    if (el.type === 'checkbox') {
+      cfg[key] = el.checked;
+    } else if (key === 'room_id') {
       cfg[key] = parseRoomIdValue(val);
       if (cfg[key]) el.value = String(cfg[key]);
     } else if (el.tagName === 'SELECT' && (val === 'true' || val === 'false')) {
@@ -621,7 +634,8 @@ function fillForm(cfg) {
   for (const key of CONFIG_KEYS) {
     const el = document.getElementById('cfg-' + key);
     if (!el || cfg[key] === undefined) continue;
-    el.value = typeof cfg[key] === 'boolean' ? (cfg[key] ? 'true' : 'false') : String(cfg[key]);
+    if (el.type === 'checkbox') el.checked = cfg[key] === true;
+    else el.value = typeof cfg[key] === 'boolean' ? (cfg[key] ? 'true' : 'false') : String(cfg[key]);
   }
   renderApiKeyProfiles(cfg.active_api_key_profile || apiKeyProfiles[0]?.name || '');
   normalizeRoomIdInput();
@@ -771,6 +785,20 @@ async function updateMonitorButtons() {
 
 let logCount = 0;
 
+const VOICE_DIALOGUE_STAGES = {
+  detected: { prefix: '检测到语音点名' },
+  collecting: { prefix: '正在收集后续语音' },
+  queued: { prefix: '语音回复已排队' },
+  queue_full: { prefix: '语音回复队列已满', level: 'warning' },
+  room_mismatch: { prefix: '直播间不一致', level: 'warning' },
+  cancelled: { prefix: '语音对话已取消', level: 'warning' },
+  processing: { prefix: '正在生成语音回复' },
+  cooldown: { prefix: '语音回复冷却中', level: 'warning' },
+  expired: { prefix: '语音回复已过期', level: 'warning' },
+  sent: { prefix: '语音回复已发送' },
+  failed: { prefix: '语音回复失败', level: 'error' },
+};
+
 function connectMonitorWS() {
   if (wsMonitor && wsMonitor.readyState === WebSocket.OPEN) return;
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -795,6 +823,13 @@ function handleWSMessage(msg) {
     addLogLine('info', msg.data.msg, msg.data.level);
   } else if (msg.type === 'danmaku') {
     addLogLine(msg.data.kind, `${msg.data.user}: ${msg.data.text}`);
+  } else if (msg.type === 'voice_dialogue') {
+    const stage = VOICE_DIALOGUE_STAGES[msg.data?.stage];
+    if (!stage) return;
+    const text = msg.data.stage === 'sent'
+      ? stage.prefix
+      : `${stage.prefix} · ${String(msg.data.message || '')}`;
+    addLogLine('voice', text, stage.level);
   } else if (msg.type === 'status') {
     updateMonitorButtons();
     return;
@@ -819,6 +854,11 @@ function addLogLine(kind, text, level) {
   else if (kind === 'bot_reply') cls += ' bot';
   else if (kind === 'bot_reply_failed') cls += ' fail';
   else if (kind === 'ignored' || kind === 'self') cls += ' muted';
+  else if (kind === 'voice') {
+    cls += ' voice';
+    if (level === 'warning') cls += ' warn';
+    else if (level === 'error') cls += ' err';
+  }
   else if (kind === 'info') {
     cls += ' info';
     if (level === 'success' || level === 'ok') cls += ' ok';
@@ -841,6 +881,304 @@ function esc(str) {
 }
 
 
+// ======================== ASR Subtitles ========================
+
+let wsAsr = null;
+let asrSubtitleCount = 0;
+let asrTranscriptIds = new Set();
+let asrReconnectTimer = null;
+let asrStableTimer = null;
+let asrReconnectAttempt = 0;
+let asrExplicitPageUnload = false;
+let asrRunning = false;
+let asrSessionGeneration = null;
+const ASR_RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 15000, 30000];
+const ASR_STABLE_CONNECTION_MS = 10000;
+
+function normalizeAsrRoomId(value) {
+  const text = String(value || '').trim();
+  if (/^\d+$/.test(text)) return Number(text) || 0;
+  const match = text.match(/^https?:\/\/(?:www\.)?live\.bilibili\.com\/(?:blanc\/)?(\d+)\/?(?:[?#].*)?$/i);
+  return match ? Number(match[1]) || 0 : 0;
+}
+
+function asrLanguageLabel(value) {
+  return ({ zh: '中文', ja: '日语', en: '英语', auto: '自动识别' })[value] || '中文';
+}
+
+function renderAsrStatus(data) {
+  const btnStart = document.getElementById('btn-asr-start');
+  const btnStop = document.getElementById('btn-asr-stop');
+  const badge = document.getElementById('asr-status');
+  const roomInput = document.getElementById('asr-room');
+  const languageSelect = document.getElementById('asr-language');
+  const promptInput = document.getElementById('asr-initial-prompt');
+  if (!btnStart || !btnStop || !badge || !roomInput || !languageSelect || !promptInput) return;
+
+  const state = String(data?.state || 'stopped');
+  const room = formatRoomDisplay(data);
+  const language = asrLanguageLabel(data?.language);
+  const lastError = data?.last_error && typeof data.last_error === 'object'
+    ? data.last_error
+    : null;
+  const errorMessage = String(lastError?.message || '语音识别发生错误');
+  asrRunning = data?.running === undefined
+    ? !['stopped', 'error'].includes(state)
+    : Boolean(data.running);
+
+  const showStart = (disabled = false, text = '启动监听') => {
+    btnStart.style.display = 'inline-flex';
+    btnStart.disabled = disabled;
+    btnStart.textContent = text;
+    btnStop.style.display = 'none';
+  };
+  const showStop = (disabled = false, text = '停止监听') => {
+    btnStart.style.display = 'none';
+    btnStop.style.display = 'inline-flex';
+    btnStop.disabled = disabled;
+    btnStop.textContent = text;
+  };
+  const inputsDisabled = !['stopped', 'error'].includes(state);
+  for (const input of [roomInput, languageSelect, promptInput]) {
+    input.disabled = inputsDisabled;
+  }
+
+  if (state === 'starting') {
+    asrRunning = true;
+    showStart(true, '启动中...');
+    badge.textContent = '启动中...';
+    badge.className = 'badge';
+  } else if (state === 'loading_model') {
+    showStop();
+    badge.textContent = '加载模型...';
+    badge.className = 'badge';
+  } else if (state === 'connecting') {
+    showStop();
+    badge.textContent = '连接直播...';
+    badge.className = 'badge';
+  } else if (state === 'running') {
+    showStop();
+    badge.textContent = room ? `监听中 · ${room} · ${language}` : `监听中 · ${language}`;
+    badge.className = 'badge live';
+  } else if (state === 'reconnecting') {
+    showStop();
+    badge.textContent = '重连中...';
+    badge.className = 'badge reconnecting';
+  } else if (state === 'stopping') {
+    asrRunning = true;
+    showStop(true, '停止中...');
+    badge.textContent = '停止中...';
+    badge.className = 'badge';
+  } else if (
+    state === 'error'
+    || (state === 'stopped' && lastError && !lastError.retryable)
+  ) {
+    if (asrRunning) showStop();
+    else showStart();
+    badge.textContent = `错误 · ${errorMessage}`;
+    badge.className = 'badge error';
+  } else {
+    showStart();
+    badge.textContent = '未启动';
+    badge.className = 'badge';
+  }
+}
+
+async function updateAsrControls() {
+  try {
+    const response = await fetch('/api/asr/status');
+    if (!response.ok) throw new Error('读取监听状态失败');
+    const data = await response.json();
+    renderAsrStatus(data);
+    if (data.running) connectAsrWS();
+  } catch (error) {
+    console.error('ASR status error:', error);
+  }
+}
+
+async function startAsr() {
+  const roomInput = document.getElementById('asr-room');
+  const languageSelect = document.getElementById('asr-language');
+  const promptInput = document.getElementById('asr-initial-prompt');
+  const roomId = normalizeAsrRoomId(roomInput?.value);
+  if (!roomId) {
+    toast('请填写正确的直播间号或直播链接', 'error');
+    return;
+  }
+  const language = String(languageSelect?.value || 'zh').trim();
+  const initialPrompt = String(promptInput?.value || '').trim().slice(0, 500);
+  roomInput.value = String(roomId);
+  promptInput.value = initialPrompt;
+  renderAsrStatus({ state: 'starting', running: true, language });
+
+  try {
+    const response = await fetch('/api/asr/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        room_id: roomId,
+        language,
+        initial_prompt: initialPrompt,
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.message || '启动监听失败');
+    asrReconnectAttempt = 0;
+    if (asrReconnectTimer) {
+      clearTimeout(asrReconnectTimer);
+      asrReconnectTimer = null;
+    }
+    renderAsrStatus(data);
+    connectAsrWS();
+  } catch (error) {
+    toast(error.message || '启动监听失败', 'error');
+    renderAsrStatus({ state: 'stopped', running: false });
+  }
+}
+
+async function stopAsr() {
+  const btn = document.getElementById('btn-asr-stop');
+  btn.disabled = true;
+  btn.textContent = '停止中...';
+  try {
+    const response = await fetch('/api/asr/stop', { method: 'POST' });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.message || '停止监听失败');
+    renderAsrStatus(data);
+  } catch (error) {
+    toast(error.message || '停止监听失败', 'error');
+    btn.disabled = false;
+    btn.textContent = '停止监听';
+  }
+}
+
+function connectAsrWS() {
+  if (wsAsr && (wsAsr.readyState === WebSocket.OPEN || wsAsr.readyState === WebSocket.CONNECTING)) return;
+  if (asrReconnectTimer) return;
+  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  wsAsr = new WebSocket(`${protocol}//${location.host}/ws/asr`);
+  wsAsr.onopen = () => {
+    if (asrStableTimer) clearTimeout(asrStableTimer);
+    asrStableTimer = setTimeout(() => {
+      asrStableTimer = null;
+      asrReconnectAttempt = 0;
+    }, ASR_STABLE_CONNECTION_MS);
+  };
+  wsAsr.onmessage = event => {
+    try {
+      handleAsrMessage(JSON.parse(event.data));
+    } catch (error) {
+      console.error('ASR WebSocket parse error:', error);
+    }
+  };
+  wsAsr.onclose = () => {
+    wsAsr = null;
+    if (asrStableTimer) {
+      clearTimeout(asrStableTimer);
+      asrStableTimer = null;
+    }
+    if (!asrExplicitPageUnload && (currentPage === 'asr' || asrRunning) && !asrReconnectTimer) {
+      const delay = asrReconnectDelay(asrReconnectAttempt);
+      asrReconnectAttempt += 1;
+      asrReconnectTimer = setTimeout(() => {
+        asrReconnectTimer = null;
+        connectAsrWS();
+      }, delay);
+    }
+  };
+}
+
+function asrReconnectDelay(attempt) {
+  const index = Math.max(0, Math.min(Number(attempt) || 0, ASR_RECONNECT_DELAYS.length - 1));
+  return ASR_RECONNECT_DELAYS[index];
+}
+
+function observeAsrGeneration(value) {
+  const generation = typeof value === 'string' ? value : '';
+  if (!generation || generation === asrSessionGeneration) return;
+  asrSessionGeneration = generation;
+  clearSubtitles();
+}
+
+function handleAsrMessage(message) {
+  if (message?.type === 'asr_reset') {
+    observeAsrGeneration(message.data?.session_generation);
+  } else if (message?.type === 'asr_status') {
+    observeAsrGeneration(message.data?.session_generation);
+    renderAsrStatus(message.data);
+  } else if (message?.type === 'transcript') {
+    observeAsrGeneration(message.data?.session_generation);
+    appendSubtitle(message.data);
+  } else if (message?.type === 'asr_system' && message.data?.message) {
+    observeAsrGeneration(message.data?.session_generation);
+    toast(message.data.message, message.data.retryable ? 'info' : 'error');
+  }
+}
+
+function formatSubtitleTime(milliseconds) {
+  const seconds = Math.max(0, Math.floor(Number(milliseconds) / 1000) || 0);
+  return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function subtitleLatency(createdAt) {
+  const receivedAt = Date.parse(createdAt || '');
+  if (!Number.isFinite(receivedAt)) return '实时';
+  return `延迟 ${Math.max(0, (Date.now() - receivedAt) / 1000).toFixed(1)}s`;
+}
+
+function appendSubtitle(data) {
+  const container = document.getElementById('subtitle-container');
+  const empty = document.getElementById('subtitle-empty');
+  if (!container) return;
+  const generation = String(data?.session_generation || '');
+  const transcriptId = String(data?.id ?? '');
+  const transcriptKey = generation && transcriptId ? `${generation}:${transcriptId}` : '';
+  if (!transcriptKey || asrTranscriptIds.has(transcriptKey)) return;
+  if (empty) empty.style.display = 'none';
+
+  const line = document.createElement('div');
+  line.className = 'subtitle-line';
+  line.dataset.subtitleId = transcriptKey;
+  const timestamp = document.createElement('span');
+  timestamp.className = 'subtitle-time';
+  timestamp.textContent = `${formatSubtitleTime(data?.start_ms)}–${formatSubtitleTime(data?.end_ms)} · ${subtitleLatency(data?.created_at)}`;
+  const text = document.createElement('span');
+  text.className = 'subtitle-text';
+  text.textContent = String(data?.text || '');
+  line.append(timestamp, text);
+  container.appendChild(line);
+  asrTranscriptIds.add(transcriptKey);
+  asrSubtitleCount += 1;
+  while (asrSubtitleCount > 500) {
+    const oldest = container.querySelector('.subtitle-line');
+    if (!oldest) break;
+    asrTranscriptIds.delete(oldest.dataset.subtitleId);
+    oldest.remove();
+    asrSubtitleCount -= 1;
+  }
+  document.getElementById('subtitle-count').textContent = `${asrSubtitleCount} 条字幕`;
+  container.scrollTop = container.scrollHeight;
+}
+
+function clearSubtitles() {
+  const container = document.getElementById('subtitle-container');
+  if (!container) return;
+  container.querySelectorAll('.subtitle-line').forEach(line => line.remove());
+  asrSubtitleCount = 0;
+  asrTranscriptIds.clear();
+  document.getElementById('subtitle-count').textContent = '0 条字幕';
+  const empty = document.getElementById('subtitle-empty');
+  if (empty) empty.style.display = 'flex';
+}
+
+window.addEventListener('beforeunload', () => {
+  asrExplicitPageUnload = true;
+  if (asrReconnectTimer) clearTimeout(asrReconnectTimer);
+  if (asrStableTimer) clearTimeout(asrStableTimer);
+  if (wsAsr) wsAsr.close();
+});
+
+
 // ======================== Init ========================
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -851,6 +1189,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initCustomSelects();
   loadConfig();
   updateMonitorButtons();
+  updateAsrControls();
 
   // auto-extract bili_jct from cookie input
   const cookieEl = document.getElementById('cfg-cookie_raw');
