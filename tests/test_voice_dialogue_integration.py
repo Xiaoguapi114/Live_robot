@@ -1,9 +1,28 @@
 import asyncio
+from collections import deque
 
 import pytest
 
 from web_bot import app as app_module
 from web_bot import voice_dialogue
+
+
+_APP_STATE_FIELDS = (
+    "voice_dialogue_coordinator",
+    "asr_ws_clients",
+    "asr_recent_events",
+    "asr_session_generation",
+    "asr_lifecycle_state",
+    "bot_running",
+    "bot_instance",
+    "bot_room_id",
+    "bot_real_room_id",
+    "output_queue",
+)
+_INITIAL_APP_STATE = {
+    name: getattr(app_module.app.state, name) for name in _APP_STATE_FIELDS
+}
+_INITIAL_BOT_OUTPUT_QUEUE = app_module.bot_engine._output_queue
 
 
 class RecordingLiveBot(app_module.bot_engine.LiveBot):
@@ -31,31 +50,30 @@ def app_voice_chain(monkeypatch):
 
     bot = RecordingLiveBot(456)
     output_queue = asyncio.Queue(maxsize=500)
-    app_module.bot_engine.set_output_queue(output_queue)
-    app_module.app.state.output_queue = output_queue
-    app_module.app.state.bot_running = True
-    app_module.app.state.bot_instance = bot
-    app_module.app.state.bot_room_id = 456
-    app_module.app.state.bot_real_room_id = 456
-    app_module.app.state.asr_ws_clients = []
-    app_module.app.state.asr_recent_events.clear()
-    app_module.app.state.asr_session_generation = None
-    app_module.app.state.asr_lifecycle_state = "stopped"
+    monkeypatch.setattr(app_module.bot_engine, "_output_queue", output_queue)
+    monkeypatch.setattr(app_module.app.state, "output_queue", output_queue)
+    monkeypatch.setattr(app_module.app.state, "bot_running", True)
+    monkeypatch.setattr(app_module.app.state, "bot_instance", bot)
+    monkeypatch.setattr(app_module.app.state, "bot_room_id", 456)
+    monkeypatch.setattr(app_module.app.state, "bot_real_room_id", 456)
+    monkeypatch.setattr(app_module.app.state, "asr_ws_clients", [])
+    monkeypatch.setattr(
+        app_module.app.state,
+        "asr_recent_events",
+        deque(maxlen=app_module.ASR_RECENT_EVENT_LIMIT),
+    )
+    monkeypatch.setattr(app_module.app.state, "asr_session_generation", None)
+    monkeypatch.setattr(app_module.app.state, "asr_lifecycle_state", "stopped")
     coordinator = voice_dialogue.VoiceDialogueCoordinator(
         app_module._voice_dialogue_runtime,
         app_module._submit_voice_reply,
         app_module._emit_voice_dialogue,
     )
-    app_module.app.state.voice_dialogue_coordinator = coordinator
+    monkeypatch.setattr(app_module.app.state, "voice_dialogue_coordinator", coordinator)
 
     yield bot, output_queue, coordinator
 
     asyncio.run(coordinator.close())
-    app_module.bot_engine.set_output_queue(None)
-    app_module.app.state.bot_running = False
-    app_module.app.state.bot_instance = None
-    app_module.app.state.bot_room_id = None
-    app_module.app.state.bot_real_room_id = None
 
 
 def _status(generation, real_room_id, state="running"):
@@ -118,7 +136,6 @@ async def test_public_asr_to_live_bot_fake_chain_is_ordered_deduplicated_and_roo
     )
     await asyncio.sleep(0.03)
     assert len(bot.requests) == 1
-
     await app_module._handle_asr_event(
         _transcript(4, "皮皮酱，再想一下", generation)
     )
@@ -152,3 +169,9 @@ async def test_public_asr_to_live_bot_fake_chain_is_ordered_deduplicated_and_roo
     )
     await asyncio.sleep(0.03)
     assert len(bot.requests) == 1
+
+
+def test_integration_fixture_restores_shared_app_state_and_output_queue():
+    for name, original in _INITIAL_APP_STATE.items():
+        assert getattr(app_module.app.state, name) is original
+    assert app_module.bot_engine._output_queue is _INITIAL_BOT_OUTPUT_QUEUE

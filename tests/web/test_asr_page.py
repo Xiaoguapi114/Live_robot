@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 import re
 import socket
 import threading
@@ -12,6 +13,27 @@ from fastapi.testclient import TestClient
 from playwright.sync_api import expect, sync_playwright
 
 from web_bot import app as app_module
+
+
+_APP_STATE_FIELDS = (
+    "asr_manager",
+    "voice_dialogue_coordinator",
+    "asr_ws_clients",
+    "asr_recent_events",
+    "asr_session_generation",
+    "asr_lifecycle_state",
+    "bot_running",
+    "bot_tasks",
+    "bot_instance",
+    "bot_room_id",
+    "bot_real_room_id",
+    "output_queue",
+    "ws_clients",
+)
+_INITIAL_APP_STATE = {
+    name: getattr(app_module.app.state, name) for name in _APP_STATE_FIELDS
+}
+_INITIAL_BOT_OUTPUT_QUEUE = app_module.bot_engine._output_queue
 
 
 class NoopVoiceDialogueCoordinator:
@@ -182,20 +204,29 @@ def fake_asr_manager(monkeypatch):
         "voice_reply_min_gap_sec": 15,
     }
     fake.config = config
-    app_module.app.state.asr_manager = fake
-    app_module.app.state.voice_dialogue_coordinator = NoopVoiceDialogueCoordinator()
-    app_module.app.state.asr_ws_clients = []
-    app_module.app.state.ws_clients = []
-    app_module.app.state.asr_recent_events.clear()
-    app_module.app.state.asr_session_generation = None
-    app_module.app.state.asr_lifecycle_state = "stopped"
-    app_module.app.state.bot_running = False
-    app_module.app.state.bot_tasks = []
-    app_module.app.state.bot_instance = None
-    app_module.app.state.bot_room_id = None
-    app_module.app.state.bot_real_room_id = None
-    app_module.app.state.output_queue = asyncio.Queue(maxsize=500)
-    app_module.bot_engine.set_output_queue(app_module.app.state.output_queue)
+    output_queue = asyncio.Queue(maxsize=500)
+    monkeypatch.setattr(app_module.app.state, "asr_manager", fake)
+    monkeypatch.setattr(
+        app_module.app.state,
+        "voice_dialogue_coordinator",
+        NoopVoiceDialogueCoordinator(),
+    )
+    monkeypatch.setattr(app_module.app.state, "asr_ws_clients", [])
+    monkeypatch.setattr(app_module.app.state, "ws_clients", [])
+    monkeypatch.setattr(
+        app_module.app.state,
+        "asr_recent_events",
+        deque(maxlen=app_module.ASR_RECENT_EVENT_LIMIT),
+    )
+    monkeypatch.setattr(app_module.app.state, "asr_session_generation", None)
+    monkeypatch.setattr(app_module.app.state, "asr_lifecycle_state", "stopped")
+    monkeypatch.setattr(app_module.app.state, "bot_running", False)
+    monkeypatch.setattr(app_module.app.state, "bot_tasks", [])
+    monkeypatch.setattr(app_module.app.state, "bot_instance", None)
+    monkeypatch.setattr(app_module.app.state, "bot_room_id", None)
+    monkeypatch.setattr(app_module.app.state, "bot_real_room_id", None)
+    monkeypatch.setattr(app_module.app.state, "output_queue", output_queue)
+    monkeypatch.setattr(app_module.bot_engine, "_output_queue", output_queue)
     monkeypatch.setattr(app_module.bot_engine, "ENABLE_VOICE_MENTION_REPLY", False)
     monkeypatch.setattr(app_module.bot_engine, "VOICE_REPLY_MIN_GAP_SEC", 15)
     monkeypatch.setattr(app_module.bot_engine, "get_config_dict", lambda: dict(config))
@@ -344,6 +375,7 @@ def test_voice_dialogue_monitor_stages_are_safe_distinct_and_bounded(live_server
         "failed",
     )
     xss = '<img id="voice-xss" src=x onerror="window.__voiceXss=true">'
+    sent_ignored = f"sent-secret-body {xss}"
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         page = browser.new_page()
@@ -370,7 +402,7 @@ def test_voice_dialogue_monitor_stages_are_safe_distinct_and_bounded(live_server
                 "type": "voice_dialogue",
                 "data": {
                     "stage": stage,
-                    "message": "语音回复已发送" if stage == "sent" else f"{stage} {xss}",
+                    "message": sent_ignored if stage == "sent" else f"{stage} {xss}",
                 },
             }
             for stage in stages
@@ -401,6 +433,7 @@ def test_voice_dialogue_monitor_stages_are_safe_distinct_and_bounded(live_server
         assert page.evaluate("window.__voiceXss") is False
         assert page.locator("#log-container").inner_text().count("唯一回复") == 1
         assert page.locator("#log-container").inner_text().count("语音回复已发送") == 1
+        expect(page.locator("#log-container")).not_to_contain_text("sent-secret-body")
 
         fake.publish_monitor_messages_to_server(
             [
@@ -718,3 +751,9 @@ def test_asr_websocket_reconnect_uses_capped_backoff_and_one_pending_timer(live_
             """
         )
         browser.close()
+
+
+def test_web_fixtures_restore_shared_app_state_and_output_queue():
+    for name, original in _INITIAL_APP_STATE.items():
+        assert getattr(app_module.app.state, name) is original
+    assert app_module.bot_engine._output_queue is _INITIAL_BOT_OUTPUT_QUEUE

@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,21 +9,53 @@ from web_bot import app as app_module
 from web_bot.voice_dialogue import VoiceReplyRequest
 
 
+_APP_STATE_FIELDS = (
+    "asr_manager",
+    "voice_dialogue_coordinator",
+    "asr_ws_clients",
+    "asr_recent_events",
+    "asr_session_generation",
+    "asr_lifecycle_state",
+    "bot_running",
+    "bot_tasks",
+    "bot_instance",
+    "bot_room_id",
+    "bot_real_room_id",
+    "output_queue",
+    "ws_clients",
+)
+_INITIAL_APP_STATE = {
+    name: getattr(app_module.app.state, name) for name in _APP_STATE_FIELDS
+}
+_INITIAL_BOT_OUTPUT_QUEUE = app_module.bot_engine._output_queue
+
+
 class RecordingVoiceDialogueCoordinator:
     def __init__(self):
         self.events = []
         self.config_changes = 0
         self.bot_stop_observations = []
         self.closed = False
+        self.call_order = []
+        self.handle_error = None
+        self.config_error = None
+        self.bot_stop_error = None
 
     async def handle_asr_event(self, event):
         self.events.append(event)
+        if self.handle_error is not None:
+            raise self.handle_error
 
     async def on_config_changed(self):
+        self.call_order.append("coordinator")
         self.config_changes += 1
+        if self.config_error is not None:
+            raise self.config_error
 
     async def on_bot_stopped(self):
         self.bot_stop_observations.append(app_module.app.state.bot_instance)
+        if self.bot_stop_error is not None:
+            raise self.bot_stop_error
 
     async def close(self):
         self.closed = True
@@ -124,25 +157,33 @@ class FakeAsrManager:
 
 
 @pytest.fixture
-def fake_voice_dialogue_coordinator():
+def fake_voice_dialogue_coordinator(monkeypatch):
     fake = RecordingVoiceDialogueCoordinator()
-    app_module.app.state.voice_dialogue_coordinator = fake
+    monkeypatch.setattr(app_module.app.state, "voice_dialogue_coordinator", fake)
     return fake
 
 
 @pytest.fixture
 def fake_asr_manager(monkeypatch, fake_voice_dialogue_coordinator):
     fake = FakeAsrManager(lambda event: app_module._handle_asr_event(event))
-    app_module.app.state.asr_manager = fake
-    app_module.app.state.asr_ws_clients = []
-    app_module.app.state.asr_recent_events.clear()
-    app_module.app.state.asr_session_generation = None
-    app_module.app.state.asr_lifecycle_state = "stopped"
-    app_module.app.state.bot_running = False
-    app_module.app.state.bot_tasks = []
-    app_module.app.state.bot_instance = None
-    app_module.app.state.bot_room_id = None
-    app_module.app.state.bot_real_room_id = None
+    output_queue = asyncio.Queue(maxsize=500)
+    monkeypatch.setattr(app_module.app.state, "asr_manager", fake)
+    monkeypatch.setattr(app_module.app.state, "asr_ws_clients", [])
+    monkeypatch.setattr(
+        app_module.app.state,
+        "asr_recent_events",
+        deque(maxlen=app_module.ASR_RECENT_EVENT_LIMIT),
+    )
+    monkeypatch.setattr(app_module.app.state, "asr_session_generation", None)
+    monkeypatch.setattr(app_module.app.state, "asr_lifecycle_state", "stopped")
+    monkeypatch.setattr(app_module.app.state, "bot_running", False)
+    monkeypatch.setattr(app_module.app.state, "bot_tasks", [])
+    monkeypatch.setattr(app_module.app.state, "bot_instance", None)
+    monkeypatch.setattr(app_module.app.state, "bot_room_id", None)
+    monkeypatch.setattr(app_module.app.state, "bot_real_room_id", None)
+    monkeypatch.setattr(app_module.app.state, "output_queue", output_queue)
+    monkeypatch.setattr(app_module.app.state, "ws_clients", [])
+    monkeypatch.setattr(app_module.bot_engine, "_output_queue", output_queue)
     monkeypatch.setattr(
         app_module.bot_engine,
         "get_config_dict",
@@ -889,25 +930,61 @@ def test_handle_asr_event_forwards_only_accepted_sanitized_dialogue_events(
     )
 
 
+def test_coordinator_failure_does_not_block_sanitized_asr_broadcast_or_log_secret(
+    fake_asr_manager, fake_voice_dialogue_coordinator, capsys
+):
+    generation = "isolated-generation"
+    app_module.app.state.asr_session_generation = generation
+    app_module.app.state.asr_lifecycle_state = "running"
+    queued_client = app_module._AsrWsClient(object())
+    app_module.app.state.asr_ws_clients.append(queued_client)
+    secret = "https://secret.invalid/private-token"
+    fake_voice_dialogue_coordinator.handle_error = RuntimeError(
+        f"coordinator failed with {secret}"
+    )
+
+    asyncio.run(
+        app_module._handle_asr_event(
+            {
+                "type": "transcript",
+                "data": {
+                    "id": "safe-1",
+                    "room_id": 123,
+                    "start_ms": 0,
+                    "end_ms": 500,
+                    "text": f"皮皮酱 {secret}",
+                    "created_at": "2026-08-09T00:00:00Z",
+                    "session_generation": generation,
+                },
+            }
+        )
+    )
+
+    assert queued_client.queue.get_nowait()["data"]["text"] == "皮皮酱 [REDACTED_URL]"
+    captured = capsys.readouterr()
+    assert secret not in captured.out
+    assert secret not in captured.err
+
+
 def test_successful_config_save_notifies_coordinator_after_apply(
     client, monkeypatch, fake_voice_dialogue_coordinator
 ):
-    calls = []
+    calls = fake_voice_dialogue_coordinator.call_order
     cfg = {
         "enable_voice_mention_reply": False,
         "voice_reply_min_gap_sec": 15,
     }
     monkeypatch.setattr(
-        app_module.bot_engine, "save_config_dict", lambda value: calls.append(("save", value))
+        app_module.bot_engine, "save_config_dict", lambda value: calls.append("save")
     )
     monkeypatch.setattr(
-        app_module.bot_engine, "apply_config", lambda value: calls.append(("apply", value))
+        app_module.bot_engine, "apply_config", lambda value: calls.append("apply")
     )
 
     response = client.post("/api/config", json={"config": cfg})
 
     assert response.json() == {"ok": True}
-    assert calls == [("save", cfg), ("apply", cfg)]
+    assert calls == ["save", "apply", "coordinator"]
     assert fake_voice_dialogue_coordinator.config_changes == 1
 
 
@@ -923,6 +1000,49 @@ def test_failed_config_save_does_not_notify_coordinator(
 
     assert response.json() == {"ok": False, "error": "invalid config"}
     assert fake_voice_dialogue_coordinator.config_changes == 0
+
+
+def test_failed_config_apply_does_not_notify_coordinator(
+    client, monkeypatch, fake_voice_dialogue_coordinator
+):
+    calls = fake_voice_dialogue_coordinator.call_order
+    monkeypatch.setattr(
+        app_module.bot_engine, "save_config_dict", lambda _cfg: calls.append("save")
+    )
+
+    def fail_apply(_cfg):
+        calls.append("apply")
+        raise ValueError("apply failed")
+
+    monkeypatch.setattr(app_module.bot_engine, "apply_config", fail_apply)
+
+    response = client.post("/api/config", json={"config": {}})
+
+    assert response.json() == {"ok": False, "error": "apply failed"}
+    assert calls == ["save", "apply"]
+    assert fake_voice_dialogue_coordinator.config_changes == 0
+
+
+def test_failed_config_callback_reports_failure_after_save_and_apply(
+    client, monkeypatch, fake_voice_dialogue_coordinator
+):
+    calls = fake_voice_dialogue_coordinator.call_order
+    monkeypatch.setattr(
+        app_module.bot_engine, "save_config_dict", lambda _cfg: calls.append("save")
+    )
+    monkeypatch.setattr(
+        app_module.bot_engine, "apply_config", lambda _cfg: calls.append("apply")
+    )
+    fake_voice_dialogue_coordinator.config_error = RuntimeError("callback failed")
+
+    response = client.post("/api/config", json={"config": {}})
+
+    assert response.json() == {
+        "ok": True,
+        "warning": "voice_dialogue_update_failed",
+    }
+    assert calls == ["save", "apply", "coordinator"]
+    assert fake_voice_dialogue_coordinator.config_changes == 1
 
 
 def test_bot_stop_clears_voice_queue_and_notifies_before_dropping_instance(
@@ -948,6 +1068,66 @@ def test_bot_stop_clears_voice_queue_and_notifies_before_dropping_instance(
     assert bot.cleared == 1
     assert fake_voice_dialogue_coordinator.bot_stop_observations == [bot]
     assert app_module.app.state.bot_instance is None
+
+
+@pytest.mark.parametrize(
+    ("clear_fails", "callback_fails", "expected_error"),
+    [
+        (True, False, "clear failed"),
+        (False, True, "stop callback failed"),
+        (True, True, "clear failed"),
+    ],
+)
+def test_bot_stop_attempts_all_cleanup_and_releases_state_after_hook_failures(
+    fake_asr_manager,
+    fake_voice_dialogue_coordinator,
+    monkeypatch,
+    clear_fails,
+    callback_fails,
+    expected_error,
+):
+    calls = []
+
+    class FailingBot:
+        def clear_voice_replies(self):
+            calls.append("clear")
+            if clear_fails:
+                raise RuntimeError("clear failed")
+            return 0
+
+    bot = FailingBot()
+    fake_voice_dialogue_coordinator.bot_stop_error = (
+        RuntimeError("stop callback failed") if callback_fails else None
+    )
+
+    async def record_stop():
+        calls.append("coordinator")
+        await RecordingVoiceDialogueCoordinator.on_bot_stopped(
+            fake_voice_dialogue_coordinator
+        )
+
+    fake_voice_dialogue_coordinator.on_bot_stopped = record_stop
+    monkeypatch.setattr(
+        app_module.bot_engine,
+        "set_output_queue",
+        lambda value: calls.append(("output_queue", value)),
+    )
+    app_module.app.state.bot_running = True
+    app_module.app.state.bot_tasks = []
+    app_module.app.state.bot_instance = bot
+    app_module.app.state.bot_room_id = 123
+    app_module.app.state.bot_real_room_id = 456
+
+    result = asyncio.run(app_module.stop_bot())
+
+    assert result == {"ok": False, "error": expected_error}
+    assert calls == ["clear", "coordinator", ("output_queue", None)]
+    assert fake_voice_dialogue_coordinator.bot_stop_observations == [bot]
+    assert app_module.app.state.bot_running is False
+    assert app_module.app.state.bot_tasks == []
+    assert app_module.app.state.bot_instance is None
+    assert app_module.app.state.bot_room_id is None
+    assert app_module.app.state.bot_real_room_id is None
 
 
 def test_voice_reply_submission_requires_current_running_bot_and_exact_room(
@@ -992,3 +1172,59 @@ def test_lifespan_closes_coordinator_and_asr_manager(
     assert fake_voice_dialogue_coordinator.closed is True
     assert fake_asr_manager.closed is True
     assert fake_asr_manager.stop_reasons == ["app_shutdown"]
+
+
+@pytest.mark.parametrize(
+    ("coordinator_error", "manager_error", "expected_error"),
+    [
+        (RuntimeError("coordinator close failed"), None, "coordinator close failed"),
+        (None, RuntimeError("manager close failed"), "manager close failed"),
+        (
+            RuntimeError("coordinator close failed"),
+            RuntimeError("manager close failed"),
+            "coordinator close failed",
+        ),
+    ],
+)
+def test_lifespan_attempts_all_cleanup_and_preserves_first_error(
+    fake_asr_manager,
+    fake_voice_dialogue_coordinator,
+    monkeypatch,
+    coordinator_error,
+    manager_error,
+    expected_error,
+):
+    calls = []
+
+    async def close_coordinator():
+        calls.append("coordinator")
+        if coordinator_error is not None:
+            raise coordinator_error
+
+    async def close_manager():
+        calls.append("manager")
+        if manager_error is not None:
+            raise manager_error
+
+    fake_voice_dialogue_coordinator.close = close_coordinator
+    fake_asr_manager.close = close_manager
+    monkeypatch.setattr(
+        app_module.bot_engine,
+        "set_output_queue",
+        lambda value: calls.append(("output_queue", value)),
+    )
+
+    async def scenario():
+        async with app_module.lifespan(app_module.app):
+            pass
+
+    with pytest.raises(RuntimeError, match=expected_error):
+        asyncio.run(scenario())
+
+    assert calls == ["coordinator", "manager", ("output_queue", None)]
+
+
+def test_api_fixtures_restore_shared_app_state_and_output_queue():
+    for name, original in _INITIAL_APP_STATE.items():
+        assert getattr(app_module.app.state, name) is original
+    assert app_module.bot_engine._output_queue is _INITIAL_BOT_OUTPUT_QUEUE

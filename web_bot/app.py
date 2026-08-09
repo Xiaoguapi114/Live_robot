@@ -227,7 +227,12 @@ async def _handle_asr_event(event: dict) -> None:
         app.state.asr_recent_events.append(public_event)
 
     if event_type in {"asr_status", "transcript"}:
-        await app.state.voice_dialogue_coordinator.handle_asr_event(public_event)
+        coordinator = getattr(app.state, "voice_dialogue_coordinator", None)
+        if coordinator is not None:
+            try:
+                await coordinator.handle_asr_event(public_event)
+            except Exception:
+                pass
 
     for client in list(app.state.asr_ws_clients):
         for reset_event in outgoing:
@@ -286,9 +291,23 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
-        await _app.state.voice_dialogue_coordinator.close()
-        await _app.state.asr_manager.close()
-        bot_engine.set_output_queue(None)
+        cleanup_error = None
+        try:
+            await _app.state.voice_dialogue_coordinator.close()
+        except BaseException as exc:
+            cleanup_error = exc
+        try:
+            await _app.state.asr_manager.close()
+        except BaseException as exc:
+            if cleanup_error is None:
+                cleanup_error = exc
+        try:
+            bot_engine.set_output_queue(None)
+        except BaseException as exc:
+            if cleanup_error is None:
+                cleanup_error = exc
+        if cleanup_error is not None:
+            raise cleanup_error
 
 
 app = FastAPI(title="Bilibili Live Bot", lifespan=lifespan)
@@ -678,7 +697,10 @@ async def save_config(req: dict):
             bot = app.state.bot_instance
             if bot is not None:
                 bot.clear_voice_replies()
-        await app.state.voice_dialogue_coordinator.on_config_changed()
+        try:
+            await app.state.voice_dialogue_coordinator.on_config_changed()
+        except Exception:
+            return {"ok": True, "warning": "voice_dialogue_update_failed"}
         return {"ok": True}
     except Exception as e:
         return {"ok": False, "error": str(e)}
@@ -971,36 +993,52 @@ async def stop_bot():
     if not app.state.bot_running:
         return {"ok": False, "error": "机器人未在运行"}
 
+    cleanup_error = None
     try:
         for task in app.state.bot_tasks:
             task.cancel()
         # 等待任务取消完成
         await asyncio.gather(*app.state.bot_tasks, return_exceptions=True)
+    except Exception as exc:
+        cleanup_error = exc
 
-        bot = app.state.bot_instance
+    bot = app.state.bot_instance
+    try:
         if bot is not None:
             bot.clear_voice_replies()
+    except Exception as exc:
+        if cleanup_error is None:
+            cleanup_error = exc
+    try:
         await app.state.voice_dialogue_coordinator.on_bot_stopped()
-        app.state.bot_tasks = []
-        app.state.bot_instance = None
-        app.state.bot_room_id = None
-        app.state.bot_real_room_id = None
-        app.state.bot_running = False
+    except Exception as exc:
+        if cleanup_error is None:
+            cleanup_error = exc
+
+    app.state.bot_tasks = []
+    app.state.bot_instance = None
+    app.state.bot_room_id = None
+    app.state.bot_real_room_id = None
+    app.state.bot_running = False
+    try:
         bot_engine.set_output_queue(None)
+    except Exception as exc:
+        if cleanup_error is None:
+            cleanup_error = exc
 
-        # 通知所有 WebSocket 客户端
-        for client in app.state.ws_clients:
-            try:
-                await client.send_json({
-                    "type": "status",
-                    "data": {"running": False, "room_id": None, "real_room_id": None},
-                })
-            except Exception:
-                pass
+    # 通知所有 WebSocket 客户端
+    for client in app.state.ws_clients:
+        try:
+            await client.send_json({
+                "type": "status",
+                "data": {"running": False, "room_id": None, "real_room_id": None},
+            })
+        except Exception:
+            pass
 
+    if cleanup_error is None:
         return {"ok": True}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+    return {"ok": False, "error": str(cleanup_error)}
 
 
 @app.get("/api/bot/status")
