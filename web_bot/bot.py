@@ -22,6 +22,7 @@ import requests
 import websockets
 from openai import AsyncOpenAI
 
+from web_bot import credential_store
 from web_bot.bili_emoticons import (
     BILI_EMOTICON_PROMPT_TEXT,
     BILI_EMOTICON_RE,
@@ -191,14 +192,15 @@ def _as_string_list(value, default) -> list:
 
 def _normalize_api_key_profiles(value) -> list:
     profiles = []
+    seen = set()
     if isinstance(value, list):
         for item in value:
             if not isinstance(item, dict):
                 continue
             name = str(item.get("name", "")).strip()
-            key = str(item.get("key", "")).strip()
-            if name and key:
-                profiles.append({"name": name, "key": key})
+            if name and name not in seen:
+                seen.add(name)
+                profiles.append({"name": name})
     return profiles
 
 
@@ -214,12 +216,87 @@ def normalize_voice_reply_min_gap(value=15) -> int:
     return value
 
 
-def _select_profile_api_key(profiles: list, active_name: str) -> str:
-    active_name = str(active_name or "").strip()
-    for item in profiles:
-        if item.get("name") == active_name:
-            return str(item.get("key", "")).strip()
-    return ""
+def _config_without_api_keys(cfg: dict) -> dict:
+    safe = dict(cfg or {})
+    safe.pop("deepseek_api_key", None)
+    safe["api_key_profiles"] = _normalize_api_key_profiles(
+        safe.get("api_key_profiles", [])
+    )
+    safe["active_api_key_profile"] = str(
+        safe.get("active_api_key_profile", "")
+    ).strip()
+    return safe
+
+
+def _write_config_file(cfg: dict) -> None:
+    path = _config_path()
+    temporary_path = f"{path}.tmp"
+    try:
+        with open(temporary_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(temporary_path, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(temporary_path)
+
+
+def _legacy_api_keys(cfg: dict) -> list:
+    entries = []
+    seen = set()
+    profiles = cfg.get("api_key_profiles", [])
+    if isinstance(profiles, list):
+        for item in profiles:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name", "")).strip()
+            api_key = str(item.get("key", "")).strip()
+            if name and api_key and name not in seen:
+                seen.add(name)
+                entries.append((name, api_key))
+
+    api_key = str(cfg.get("deepseek_api_key", "")).strip()
+    active_name = str(cfg.get("active_api_key_profile", "")).strip()
+    if api_key:
+        profile_name = active_name or "默认 Key"
+        if profile_name not in seen:
+            entries.append((profile_name, api_key))
+    return entries
+
+
+def _restore_api_key(profile_name: str, previous_api_key: str) -> None:
+    if previous_api_key:
+        credential_store.set_api_key(profile_name, previous_api_key)
+    else:
+        credential_store.delete_api_key(profile_name)
+
+
+def _migrate_legacy_api_keys(cfg: dict) -> dict:
+    entries = _legacy_api_keys(cfg)
+    if not entries:
+        return _config_without_api_keys(cfg)
+
+    previous = {}
+    try:
+        for profile_name, api_key in entries:
+            previous[profile_name] = credential_store.get_api_key(profile_name)
+            credential_store.set_api_key(profile_name, api_key)
+        safe = _config_without_api_keys(cfg)
+        existing_names = {item["name"] for item in safe["api_key_profiles"]}
+        for profile_name, _api_key in entries:
+            if profile_name not in existing_names:
+                safe["api_key_profiles"].append({"name": profile_name})
+                existing_names.add(profile_name)
+        if not safe["active_api_key_profile"]:
+            safe["active_api_key_profile"] = entries[0][0]
+        _write_config_file(safe)
+    except Exception:
+        for profile_name, previous_api_key in reversed(list(previous.items())):
+            with contextlib.suppress(Exception):
+                _restore_api_key(profile_name, previous_api_key)
+        raise
+
+    print("[安全迁移] DeepSeek API Key 已移至 Windows 凭据管理器。")
+    return safe
 
 
 def get_config_dict() -> dict:
@@ -235,13 +312,31 @@ def get_config_dict() -> dict:
     try:
         with open(path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
-        if isinstance(cfg, dict):
-            for key, value in defaults.items():
-                cfg.setdefault(key, value)
-            return cfg
+    except (OSError, json.JSONDecodeError):
         return defaults
-    except Exception:
+    if not isinstance(cfg, dict):
         return defaults
+    if _legacy_api_keys(cfg):
+        cfg = _migrate_legacy_api_keys(cfg)
+    else:
+        cfg = _config_without_api_keys(cfg)
+    for key, value in defaults.items():
+        cfg.setdefault(key, value)
+    return cfg
+
+
+def get_public_config_dict() -> dict:
+    """Return browser-safe configuration without credential values."""
+    cfg = get_config_dict()
+    public = dict(cfg)
+    public["api_key_profiles"] = [
+        {
+            "name": item["name"],
+            "configured": bool(credential_store.get_api_key(item["name"])),
+        }
+        for item in _normalize_api_key_profiles(cfg.get("api_key_profiles", []))
+    ]
+    return public
 
 
 def save_config_dict(cfg: dict) -> None:
@@ -255,11 +350,63 @@ def save_config_dict(cfg: dict) -> None:
     )
     if "room_id" in cfg:
         cfg["room_id"] = normalize_room_id(cfg.get("room_id"), ROOM_ID)
-    cfg["api_key_profiles"] = _normalize_api_key_profiles(cfg.get("api_key_profiles", []))
-    cfg["active_api_key_profile"] = str(cfg.get("active_api_key_profile", "")).strip()
-    path = _config_path()
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    cfg = _config_without_api_keys(cfg)
+    _write_config_file(cfg)
+
+
+def save_api_key_profile(profile_name: str, api_key: str) -> dict:
+    name = str(profile_name or "").strip()
+    secret = str(api_key or "").strip()
+    if not name:
+        raise ValueError("Key 名称不能为空。")
+    if len(name) > 100:
+        raise ValueError("Key 名称不能超过 100 个字符。")
+    if not secret:
+        raise ValueError("API Key 不能为空。")
+    if len(secret) > 1024:
+        raise ValueError("API Key 过长。")
+
+    cfg = get_config_dict()
+    previous_api_key = credential_store.get_api_key(name)
+    credential_store.set_api_key(name, secret)
+    try:
+        profiles = _normalize_api_key_profiles(cfg.get("api_key_profiles", []))
+        if not any(item["name"] == name for item in profiles):
+            profiles.append({"name": name})
+        cfg["api_key_profiles"] = profiles
+        cfg["active_api_key_profile"] = name
+        save_config_dict(cfg)
+    except Exception:
+        with contextlib.suppress(Exception):
+            _restore_api_key(name, previous_api_key)
+        raise
+    return cfg
+
+
+def delete_api_key_profile(profile_name: str) -> dict:
+    name = str(profile_name or "").strip()
+    if not name:
+        raise ValueError("Key 名称不能为空。")
+
+    cfg = get_config_dict()
+    previous_api_key = credential_store.get_api_key(name)
+    credential_store.delete_api_key(name)
+    try:
+        profiles = [
+            item
+            for item in _normalize_api_key_profiles(cfg.get("api_key_profiles", []))
+            if item["name"] != name
+        ]
+        cfg["api_key_profiles"] = profiles
+        if str(cfg.get("active_api_key_profile", "")).strip() == name:
+            cfg["active_api_key_profile"] = profiles[0]["name"] if profiles else ""
+        save_config_dict(cfg)
+    except Exception:
+        if previous_api_key:
+            with contextlib.suppress(Exception):
+                credential_store.set_api_key(name, previous_api_key)
+        raise
+    return cfg
 
 
 def apply_config(cfg: dict) -> None:
@@ -285,10 +432,13 @@ def apply_config(cfg: dict) -> None:
         cfg.get("voice_reply_min_gap_sec", 15)
     )
 
-    API_KEY_PROFILES = _normalize_api_key_profiles(cfg.get("api_key_profiles", []))
-    ACTIVE_API_KEY_PROFILE = str(cfg.get("active_api_key_profile", "")).strip()
-    profile_api_key = _select_profile_api_key(API_KEY_PROFILES, ACTIVE_API_KEY_PROFILE)
-    DEEPSEEK_API_KEY = profile_api_key or str(cfg.get("deepseek_api_key", DEEPSEEK_API_KEY)).strip()
+    api_key_profiles = _normalize_api_key_profiles(cfg.get("api_key_profiles", []))
+    active_api_key_profile = str(cfg.get("active_api_key_profile", "")).strip()
+    deepseek_api_key = credential_store.get_api_key(active_api_key_profile)
+
+    API_KEY_PROFILES = api_key_profiles
+    ACTIVE_API_KEY_PROFILE = active_api_key_profile
+    DEEPSEEK_API_KEY = deepseek_api_key
     DEEPSEEK_BASE_URL = str(cfg.get("deepseek_base_url", DEEPSEEK_BASE_URL)).strip() or DEEPSEEK_BASE_URL
     DEEPSEEK_MODEL = str(cfg.get("deepseek_model", DEEPSEEK_MODEL)).strip() or DEEPSEEK_MODEL
     DEEPSEEK_THINKING_ENABLED = _as_bool(cfg.get("deepseek_thinking_enabled"), DEEPSEEK_THINKING_ENABLED)

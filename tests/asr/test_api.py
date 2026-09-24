@@ -1089,6 +1089,44 @@ def test_failed_config_callback_reports_failure_after_save_and_apply(
     assert fake_voice_dialogue_coordinator.config_changes == 1
 
 
+def test_api_key_save_response_never_contains_secret(client, monkeypatch):
+    config = {
+        "api_key_profiles": [{"name": "primary"}],
+        "active_api_key_profile": "primary",
+    }
+    monkeypatch.setattr(
+        app_module.bot_engine, "save_api_key_profile", lambda _name, _key: config
+    )
+    monkeypatch.setattr(app_module.bot_engine, "apply_config", lambda _cfg: None)
+    monkeypatch.setattr(
+        app_module.bot_engine,
+        "get_public_config_dict",
+        lambda: {
+            **config,
+            "api_key_profiles": [{"name": "primary", "configured": True}],
+        },
+    )
+
+    response = client.post(
+        "/api/api-keys", json={"name": "primary", "key": "request-secret"}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert "request-secret" not in response.text
+
+
+def test_api_key_mutation_rejects_cross_site_requests(client):
+    response = client.post(
+        "/api/api-keys",
+        json={"name": "primary", "key": "request-secret"},
+        headers={"Origin": "https://attacker.example"},
+    )
+
+    assert response.status_code == 403
+    assert "request-secret" not in response.text
+
+
 def test_bot_stop_clears_voice_queue_and_notifies_before_dropping_instance(
     fake_asr_manager, fake_voice_dialogue_coordinator
 ):

@@ -35,6 +35,9 @@ INFERENCE_QUEUE_CAPACITY = 2
 BACKPRESSURE_WARNING_SECONDS = 30.0
 RETRY_DELAYS = (1, 2, 4, 8, 15, 30)
 PROCESS_WAIT_SECONDS = 2.0
+MIN_AUDIO_RMS = 0.003
+MAX_NO_SPEECH_PROBABILITY = 0.6
+MIN_AVERAGE_LOG_PROBABILITY = -1.0
 _BROWSER_USER_AGENT = "Mozilla/5.0"
 _CUDA_UNAVAILABLE_MARKERS = (
     "cublas64_",
@@ -439,6 +442,11 @@ def _transcribe_window(
 ) -> bool:
     pcm_float32 = numpy.frombuffer(pcm, dtype="<i2").astype(numpy.float32)
     pcm_float32 /= 32768.0
+    if (
+        pcm_float32.size == 0
+        or float(numpy.sqrt(numpy.mean(numpy.square(pcm_float32)))) < MIN_AUDIO_RMS
+    ):
+        return True
     try:
         segments, _ = model.transcribe(
             pcm_float32,
@@ -450,7 +458,19 @@ def _transcribe_window(
             word_timestamps=False,
             initial_prompt=settings.initial_prompt or None,
         )
-        text = "".join(str(getattr(segment, "text", "")) for segment in segments)
+        reliable_text = []
+        for segment in segments:
+            average_log_probability = float(getattr(segment, "avg_logprob", 0.0))
+            no_speech_probability = float(getattr(segment, "no_speech_prob", 0.0))
+            if (
+                not numpy.isfinite(average_log_probability)
+                or not numpy.isfinite(no_speech_probability)
+                or average_log_probability < MIN_AVERAGE_LOG_PROBABILITY
+                or no_speech_probability > MAX_NO_SPEECH_PROBABILITY
+            ):
+                continue
+            reliable_text.append(str(getattr(segment, "text", "")))
+        text = "".join(reliable_text)
     except Exception as error:
         _diagnose_exception("model inference failed", error)
         _emit_error(emit, "model_inference_failed", "语音识别失败", False)

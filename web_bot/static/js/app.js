@@ -232,7 +232,9 @@ document.querySelectorAll('.nav-item').forEach(btn => {
 });
 
 function switchPage(page) {
+  const previousPage = currentPage;
   currentPage = page;
+  if (previousPage === 'monitor' && page !== 'monitor') cancelMonitorReconnect();
   document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
   document.querySelector(`.nav-item[data-page="${page}"]`).classList.add('active');
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
@@ -240,7 +242,10 @@ function switchPage(page) {
   applyAnimeMood(page);
 
   if (page === 'basic' || page === 'persona' || page === 'advanced') loadConfig();
-  if (page === 'monitor') updateMonitorButtons();
+  if (page === 'monitor') {
+    updateMonitorButtons();
+    connectMonitorWS();
+  }
   if (page === 'asr') {
     updateAsrControls();
     connectAsrWS();
@@ -502,10 +507,9 @@ function normalizeApiKeyProfiles(value) {
   const out = [];
   value.forEach(item => {
     const name = String(item?.name || '').trim();
-    const key = String(item?.key || '').trim();
-    if (!name || !key || seen.has(name)) return;
+    if (!name || seen.has(name)) return;
     seen.add(name);
-    out.push({ name, key });
+    out.push({ name, configured: item?.configured === true });
   });
   return out;
 }
@@ -545,7 +549,7 @@ function renderApiKeyProfiles(activeName) {
     const row = document.createElement('button');
     row.type = 'button';
     row.className = 'api-profile-item' + (item.name === select.value ? ' active' : '');
-    row.textContent = item.name;
+    row.textContent = item.name + (item.configured ? ' · 已设置' : ' · 未设置');
     row.onclick = () => {
       select.value = item.name;
       syncApiKeyProfileForm();
@@ -560,42 +564,65 @@ function syncApiKeyProfileForm(shouldRender) {
   const nameEl = document.getElementById('api-profile-name');
   const keyEl = document.getElementById('api-profile-key');
   if (nameEl) nameEl.value = active?.name || '';
-  if (keyEl) keyEl.value = active?.key || '';
+  if (keyEl) {
+    keyEl.value = '';
+    keyEl.placeholder = active?.configured ? '已安全保存，输入新 Key 可替换' : 'sk-...';
+  }
   if (shouldRender !== false) renderApiKeyProfiles(active?.name || '');
 }
 
-function captureApiKeyProfileDraft() {
+async function saveApiKeyProfile() {
   const name = String(document.getElementById('api-profile-name')?.value || '').trim();
   const key = String(document.getElementById('api-profile-key')?.value || '').trim();
-  if (!name || !key) return false;
-  const idx = apiKeyProfiles.findIndex(item => item.name === name);
-  if (idx >= 0) apiKeyProfiles[idx] = { name, key };
-  else apiKeyProfiles.push({ name, key });
-  const select = document.getElementById('cfg-active_api_key_profile');
-  if (select) select.value = name;
-  renderApiKeyProfiles(name);
-  return true;
-}
-
-function saveApiKeyProfile() {
-  if (!captureApiKeyProfileDraft()) {
+  if (!name || !key) {
     toast('请填写 Key 名称和 API Key', 'error');
     return;
   }
-  toast('API Key 已保存', 'success');
+  try {
+    const resp = await fetch('/api/api-keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, key }),
+    });
+    const data = await resp.json();
+    document.getElementById('api-profile-key').value = '';
+    if (!data.ok) {
+      toast('API Key 保存失败: ' + data.error, 'error');
+      return;
+    }
+    apiKeyProfiles = normalizeApiKeyProfiles(data.config?.api_key_profiles);
+    renderApiKeyProfiles(data.config?.active_api_key_profile || name);
+    toast('API Key 已安全保存到 Windows 凭据管理器', 'success');
+  } catch (e) {
+    document.getElementById('api-profile-key').value = '';
+    toast('API Key 保存失败: ' + e.message, 'error');
+  }
 }
 
-function deleteApiKeyProfile() {
+async function deleteApiKeyProfile() {
   const select = document.getElementById('cfg-active_api_key_profile');
   const activeName = select?.value || '';
   if (!activeName) return;
-  apiKeyProfiles = apiKeyProfiles.filter(item => item.name !== activeName);
-  renderApiKeyProfiles(apiKeyProfiles[0]?.name || '');
-  toast('API Key 已删除', 'info');
+  try {
+    const resp = await fetch('/api/api-keys', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: activeName }),
+    });
+    const data = await resp.json();
+    if (!data.ok) {
+      toast('API Key 删除失败: ' + data.error, 'error');
+      return;
+    }
+    apiKeyProfiles = normalizeApiKeyProfiles(data.config?.api_key_profiles);
+    renderApiKeyProfiles(data.config?.active_api_key_profile || '');
+    toast('API Key 已从 Windows 凭据管理器删除', 'info');
+  } catch (e) {
+    toast('API Key 删除失败: ' + e.message, 'error');
+  }
 }
 
 function getFormConfig() {
-  captureApiKeyProfileDraft();
   const cfg = {};
   for (const key of CONFIG_KEYS) {
     const el = document.getElementById('cfg-' + key);
@@ -616,21 +643,14 @@ function getFormConfig() {
     }
   }
   const active = getActiveApiKeyProfile();
-  cfg.api_key_profiles = apiKeyProfiles.map(item => ({ name: item.name, key: item.key }));
+  cfg.api_key_profiles = apiKeyProfiles.map(item => ({ name: item.name }));
   cfg.active_api_key_profile = active?.name || '';
-  cfg.deepseek_api_key = active?.key || '';
   return cfg;
 }
 
 function fillForm(cfg) {
   if (!cfg || Object.keys(cfg).length === 0) return;
   apiKeyProfiles = normalizeApiKeyProfiles(cfg.api_key_profiles);
-  if (apiKeyProfiles.length === 0 && cfg.deepseek_api_key) {
-    apiKeyProfiles = [{
-      name: cfg.active_api_key_profile || '默认 Key',
-      key: String(cfg.deepseek_api_key).trim(),
-    }];
-  }
   for (const key of CONFIG_KEYS) {
     const el = document.getElementById('cfg-' + key);
     if (!el || cfg[key] === undefined) continue;
@@ -684,6 +704,22 @@ async function saveConfig(options) {
 // ======================== Bot Control ========================
 
 let wsMonitor = null;
+let monitorReconnectTimer = null;
+let monitorStableTimer = null;
+let monitorReconnectAttempt = 0;
+let monitorExplicitPageUnload = false;
+const MONITOR_RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 15000, 30000];
+const MONITOR_STABLE_CONNECTION_MS = 10000;
+
+function monitorReconnectDelay(attempt) {
+  return MONITOR_RECONNECT_DELAYS[Math.min(attempt, MONITOR_RECONNECT_DELAYS.length - 1)];
+}
+
+function cancelMonitorReconnect() {
+  if (!monitorReconnectTimer) return;
+  clearTimeout(monitorReconnectTimer);
+  monitorReconnectTimer = null;
+}
 
 function formatRoomDisplay(data) {
   const inputRoomId = data?.input_room_id ?? data?.room_id;
@@ -736,6 +772,7 @@ async function stopBot() {
   const btn = document.getElementById('btn-stop');
   btn.disabled = true;
   btn.textContent = '停止中...';
+  cancelMonitorReconnect();
 
   try {
     const resp = await fetch('/api/bot/stop', { method: 'POST' });
@@ -745,6 +782,7 @@ async function stopBot() {
     toast('网络错误: ' + e.message, 'error');
   }
 
+  cancelMonitorReconnect();
   updateMonitorButtons();
   if (wsMonitor) { wsMonitor.close(); wsMonitor = null; }
 }
@@ -800,18 +838,46 @@ const VOICE_DIALOGUE_STAGES = {
 };
 
 function connectMonitorWS() {
-  if (wsMonitor && wsMonitor.readyState === WebSocket.OPEN) return;
+  if (monitorReconnectTimer) return;
+  if (wsMonitor && [WebSocket.CONNECTING, WebSocket.OPEN].includes(wsMonitor.readyState)) return;
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  wsMonitor = new WebSocket(`${protocol}//${location.host}/ws/monitor`);
+  const socket = new WebSocket(`${protocol}//${location.host}/ws/monitor`);
+  let socketStableTimer = null;
+  wsMonitor = socket;
 
-  wsMonitor.onmessage = (event) => {
+  socket.onopen = () => {
+    if (monitorStableTimer) clearTimeout(monitorStableTimer);
+    socketStableTimer = setTimeout(() => {
+      if (monitorStableTimer === socketStableTimer) monitorStableTimer = null;
+      if (wsMonitor === socket) monitorReconnectAttempt = 0;
+    }, MONITOR_STABLE_CONNECTION_MS);
+    monitorStableTimer = socketStableTimer;
+  };
+
+  socket.onmessage = (event) => {
+    if (wsMonitor !== socket) return;
     try {
       const msg = JSON.parse(event.data);
       handleWSMessage(msg);
     } catch (e) { console.error('WS parse:', e); }
   };
 
-  wsMonitor.onclose = () => { wsMonitor = null; };
+  socket.onclose = () => {
+    if (socketStableTimer) clearTimeout(socketStableTimer);
+    if (monitorStableTimer === socketStableTimer) {
+      monitorStableTimer = null;
+    }
+    if (wsMonitor !== socket) return;
+    wsMonitor = null;
+    if (!monitorExplicitPageUnload && currentPage === 'monitor' && !monitorReconnectTimer) {
+      const delay = monitorReconnectDelay(monitorReconnectAttempt);
+      monitorReconnectAttempt += 1;
+      monitorReconnectTimer = setTimeout(() => {
+        monitorReconnectTimer = null;
+        connectMonitorWS();
+      }, delay);
+    }
+  };
 }
 
 function handleWSMessage(msg) {
@@ -1172,6 +1238,10 @@ function clearSubtitles() {
 }
 
 window.addEventListener('beforeunload', () => {
+  monitorExplicitPageUnload = true;
+  if (monitorReconnectTimer) clearTimeout(monitorReconnectTimer);
+  if (monitorStableTimer) clearTimeout(monitorStableTimer);
+  if (wsMonitor) wsMonitor.close();
   asrExplicitPageUnload = true;
   if (asrReconnectTimer) clearTimeout(asrReconnectTimer);
   if (asrStableTimer) clearTimeout(asrStableTimer);

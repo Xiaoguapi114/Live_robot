@@ -55,4 +55,5 @@ def test_environment_exactly_pins_the_runtime_validated_by_acceptance():
         "playwright==1.48.0",
         "beautifulsoup4==4.15.0",
         "pyyaml==6.0.3",
+        "keyring==25.6.0",
     }

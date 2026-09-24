@@ -727,15 +727,28 @@ async def qr_poll(req: dict):
 # ======================== 配置管理 ========================
 
 @app.get("/api/config")
-async def get_config():
+async def get_config(request: Request):
     """读取当前配置。"""
-    cfg = bot_engine.get_config_dict()
-    return {"ok": True, "config": cfg}
+    if not _local_request_allowed(request):
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "error": "配置仅允许本机同源页面访问"},
+        )
+    try:
+        cfg = bot_engine.get_public_config_dict()
+        return {"ok": True, "config": cfg}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
 
 @app.post("/api/config")
-async def save_config(req: dict):
+async def save_config(request: Request, req: dict):
     """保存配置。"""
+    if not _local_request_allowed(request):
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "error": "配置仅允许本机同源页面访问"},
+        )
     try:
         cfg = req.get("config", {})
         bot_engine.save_config_dict(cfg)
@@ -749,6 +762,38 @@ async def save_config(req: dict):
         except Exception:
             return {"ok": True, "warning": "voice_dialogue_update_failed"}
         return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/api-keys")
+async def save_api_key(request: Request, req: dict):
+    """将 DeepSeek API Key 保存到操作系统凭据管理器。"""
+    if not _local_request_allowed(request):
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "error": "API Key 仅允许本机同源页面修改"},
+        )
+    try:
+        cfg = bot_engine.save_api_key_profile(req.get("name"), req.get("key"))
+        bot_engine.apply_config(cfg)
+        return {"ok": True, "config": bot_engine.get_public_config_dict()}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.delete("/api/api-keys")
+async def delete_api_key(request: Request, req: dict):
+    """从操作系统凭据管理器删除 DeepSeek API Key。"""
+    if not _local_request_allowed(request):
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "error": "API Key 仅允许本机同源页面修改"},
+        )
+    try:
+        cfg = bot_engine.delete_api_key_profile(req.get("name"))
+        bot_engine.apply_config(cfg)
+        return {"ok": True, "config": bot_engine.get_public_config_dict()}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -810,7 +855,7 @@ def _origin_tuple(value: str, allow_path: bool = False) -> Optional[tuple[str, s
     return scheme, host, port or (443 if scheme == "https" else 80)
 
 
-def _asr_request_allowed(request: object) -> bool:
+def _local_request_allowed(request: object) -> bool:
     url = getattr(request, "url", None)
     headers = getattr(request, "headers", {})
     host = getattr(url, "hostname", None)
@@ -846,7 +891,7 @@ def _asr_error(status_code: int, code: str, message: str, **extra: object):
 
 @app.post("/api/asr/start")
 async def start_asr(request: Request, req: dict):
-    if not _asr_request_allowed(request):
+    if not _local_request_allowed(request):
         return _asr_error(
             403,
             "origin_forbidden",
@@ -916,7 +961,7 @@ async def start_asr(request: Request, req: dict):
 
 @app.post("/api/asr/stop")
 async def stop_asr(request: Request):
-    if not _asr_request_allowed(request):
+    if not _local_request_allowed(request):
         return _asr_error(
             403,
             "origin_forbidden",
@@ -945,7 +990,7 @@ async def asr_status():
 
 @app.websocket("/ws/asr")
 async def ws_asr(ws: WebSocket):
-    if not _asr_request_allowed(ws):
+    if not _local_request_allowed(ws):
         await ws.close(code=1008)
         return
     await ws.accept()

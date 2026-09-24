@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Bilibili Live Bot</title>
 <link rel="icon" href="/static/logo/pipi.jpg">
-<link rel="stylesheet" href="/static/css/style.css?v=20260809-voice-dialogue">
+<link rel="stylesheet" href="/static/css/style.css?v=20260809-ui-footer">
 </head>
 <body>
 
@@ -220,10 +220,10 @@
           </div>
           <div class="field">
             <label class="field-label">API Key</label>
-            <input type="password" class="input mono" id="api-profile-key" placeholder="sk-..." autocomplete="off">
+            <input type="password" class="input mono" id="api-profile-key" placeholder="sk-..." autocomplete="new-password">
           </div>
           <div class="actions compact-actions">
-            <button class="btn btn-accent" onclick="saveApiKeyProfile()">保存 Key</button>
+            <button class="btn btn-accent" onclick="saveApiKeyProfile()">设置或替换 Key</button>
             <button class="btn btn-danger" onclick="deleteApiKeyProfile()">删除当前</button>
           </div>
           <div class="api-profile-list" id="api-profile-list"></div>
@@ -439,13 +439,37 @@
         </div>
       </div>
     </section>
+
+    <footer class="site-footer" aria-label="使用与合规说明">
+      <div class="site-footer-inner">
+        <div class="site-footer-heading">
+          <strong>使用与合规说明</strong>
+          <span>请在启用直播机器人与 AI 功能前阅读</span>
+        </div>
+        <div class="site-footer-grid">
+          <section class="site-footer-notice">
+            <h2>使用免责声明</h2>
+            <p>本工具仅用于合法的直播辅助、学习与研究。使用者应遵守所在地法律法规及平台规则，妥善保管 Cookie、API Key 等敏感信息，并自行承担因不当使用、账号风险或数据损失产生的责任。</p>
+          </section>
+          <section class="site-footer-notice">
+            <h2>AI 使用提醒</h2>
+            <p>AI 生成或整理的内容可能存在错误、偏差或遗漏，请在发布或执行前人工复核。请勿将其作为医疗、法律、财务等专业意见，或高风险决策的唯一依据。</p>
+          </section>
+          <section class="site-footer-notice">
+            <h2>专利与知识产权</h2>
+            <p>本页面不构成任何专利许可或权利保证。项目代码、界面与文档的权利以仓库许可及实际权属为准；Bilibili 等第三方名称、商标、接口与素材的权利归各自权利人所有。</p>
+          </section>
+        </div>
+        <p class="site-footer-meta">本项目为非官方工具，与 Bilibili 及相关第三方平台不存在隶属、授权或背书关系。</p>
+      </div>
+    </footer>
   </main>
 </div>
 
 <div class="toast-container" id="toast-container"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
-<script src="/static/js/app.js?v=20260809-voice-dialogue"></script>
+<script src="/static/js/app.js?v=20260831-monitor-reconnect"></script>
 
 </body>
 </html>

@@ -238,6 +238,67 @@ def test_run_session_loads_once_and_transcribes_normalized_pcm(
     assert "https://cdn.invalid/live.flv?[REDACTED]" in diagnostic
 
 
+def test_transcribe_window_skips_silence_before_model_inference():
+    calls = []
+    emitted = []
+
+    class UnexpectedModel:
+        def transcribe(self, audio, **kwargs):
+            calls.append((audio, kwargs))
+            return [SimpleNamespace(text="不应出现的幻觉字幕")], None
+
+    succeeded = worker._transcribe_window(
+        UnexpectedModel(),
+        WorkerSettings(),
+        struct.pack("<h", 0) * (16_000 * 6),
+        0,
+        123,
+        worker.TranscriptAccumulator(),
+        emitted.append,
+    )
+
+    assert succeeded is True
+    assert calls == []
+    assert emitted == []
+
+
+def test_transcribe_window_discards_unreliable_segments_but_keeps_clear_speech():
+    emitted = []
+
+    class MixedConfidenceModel:
+        def transcribe(self, audio, **kwargs):
+            return [
+                SimpleNamespace(
+                    text="优优独播剧场—YoYo Television Series Exclusive",
+                    avg_logprob=-0.2,
+                    no_speech_prob=0.92,
+                ),
+                SimpleNamespace(
+                    text="含混错误内容",
+                    avg_logprob=-1.35,
+                    no_speech_prob=0.08,
+                ),
+                SimpleNamespace(
+                    text="主播正在说话",
+                    avg_logprob=-0.25,
+                    no_speech_prob=0.06,
+                ),
+            ], None
+
+    succeeded = worker._transcribe_window(
+        MixedConfidenceModel(),
+        WorkerSettings(),
+        struct.pack("<h", 4096) * (16_000 * 6),
+        0,
+        123,
+        worker.TranscriptAccumulator(),
+        emitted.append,
+    )
+
+    assert succeeded is True
+    assert [message["data"]["text"] for message in emitted] == ["主播正在说话"]
+
+
 @pytest.mark.parametrize(
     ("options", "expected_code", "expected_message"),
     [
@@ -337,8 +398,8 @@ def test_transcript_timestamps_continue_after_reconnect():
     stop_event = ImmediateRetryEvent()
     emitted = []
     processes = [
-        FakeProcess(pcm=struct.pack("<h", 1) * (16_000 * 6)),
-        FakeProcess(pcm=struct.pack("<h", 2) * (16_000 * 6)),
+        FakeProcess(pcm=struct.pack("<h", 1024) * (16_000 * 6)),
+        FakeProcess(pcm=struct.pack("<h", 2048) * (16_000 * 6)),
     ]
     transcribe_count = 0
     first_samples = []
@@ -368,7 +429,7 @@ def test_transcript_timestamps_continue_after_reconnect():
     assert [item["id"] for item in transcripts] == [1, 2]
     assert [item["start_ms"] for item in transcripts] == [0, 6000]
     assert [item["end_ms"] for item in transcripts] == [6000, 12000]
-    assert first_samples == pytest.approx([1 / 32768, 2 / 32768])
+    assert first_samples == pytest.approx([1024 / 32768, 2048 / 32768])
 
 
 def test_stop_during_stream_resolution_does_not_launch_ffmpeg():
@@ -404,7 +465,7 @@ def test_backpressure_warning_is_throttled_across_reconnects(monkeypatch):
     transcribe_count = 0
     window_samples = 16_000 * 6
     advance_samples = 16_000 * 5
-    pcm = struct.pack("<h", 1) * (window_samples + advance_samples * 6)
+    pcm = struct.pack("<h", 1024) * (window_samples + advance_samples * 6)
 
     def ffmpeg_factory(args):
         nonlocal process_count
@@ -449,7 +510,7 @@ def test_stop_terminates_ffmpeg_before_closing_reader_pipe():
             super().close()
 
     process = FakeProcess()
-    pcm = struct.pack("<h", 0) * (16_000 * 6)
+    pcm = struct.pack("<h", 1024) * (16_000 * 6)
     process.stdout = OrderedPipe(process, pcm)
 
     class StoppingModel:

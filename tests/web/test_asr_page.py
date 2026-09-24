@@ -217,6 +217,15 @@ class FakeAsrManager:
         assert self.loop is not None
         asyncio.run_coroutine_threadsafe(close_sockets(), self.loop).result(timeout=2)
 
+    def close_monitor_sockets_on_server(self):
+        async def close_sockets():
+            await asyncio.gather(
+                *(client.close() for client in list(app_module.app.state.ws_clients))
+            )
+
+        assert self.loop is not None
+        asyncio.run_coroutine_threadsafe(close_sockets(), self.loop).result(timeout=2)
+
     def complete_stop_on_server(self):
         async def complete_stop():
             assert self.stop_completion is not None
@@ -362,8 +371,8 @@ def test_index_exposes_independent_asr_controls(client):
     assert soup.select_one("#subtitle-container").get("aria-live") == "polite"
     stylesheet = soup.select_one('link[href^="/static/css/style.css?"]')["href"]
     script = soup.select_one('script[src^="/static/js/app.js?"]')["src"]
-    assert stylesheet.endswith("?v=20260809-voice-dialogue")
-    assert script.endswith("?v=20260809-voice-dialogue")
+    assert stylesheet.endswith("?v=20260809-ui-footer")
+    assert script.endswith("?v=20260831-monitor-reconnect")
 
 
 def test_basic_settings_expose_voice_dialogue_defaults(client):
@@ -497,6 +506,148 @@ def test_voice_dialogue_monitor_stages_are_safe_distinct_and_bounded(live_server
         expect(page.locator("#log-container")).to_contain_text("bounded-504")
 
 
+def test_monitor_reconnects_and_displays_latest_message_after_socket_closes(live_server):
+    base_url, fake = live_server
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.evaluate(
+            """
+            async () => {
+              const response = await fetch('/api/asr/start', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ room_id: 456 }),
+              });
+              if (!response.ok) throw new Error(`ASR start failed: ${response.status}`);
+            }
+            """
+        )
+        page.get_by_role("button", name="弹幕监控").click()
+        page.wait_for_function("wsMonitor && wsMonitor.readyState === WebSocket.OPEN")
+
+        fake.publish_monitor_messages_to_server(
+            [{"type": "danmaku", "data": {"kind": "normal", "user": "观众", "text": "断线前"}}]
+        )
+        expect(page.locator("#log-container")).to_contain_text("断线前")
+
+        fake.close_monitor_sockets_on_server()
+        page.wait_for_function("!wsMonitor || wsMonitor.readyState !== WebSocket.OPEN")
+        page.wait_for_function(
+            "wsMonitor && wsMonitor.readyState === WebSocket.OPEN", timeout=3000
+        )
+
+        fake.publish_monitor_messages_to_server(
+            [{"type": "danmaku", "data": {"kind": "normal", "user": "观众", "text": "最新弹幕"}}]
+        )
+        expect(page.locator("#log-container")).to_contain_text("最新弹幕")
+
+
+def test_closing_monitor_socket_cannot_clear_its_open_replacement(live_server):
+    base_url, _fake = live_server
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.get_by_role("button", name="弹幕监控").click()
+        page.wait_for_function("wsMonitor && wsMonitor.readyState === WebSocket.OPEN")
+
+        page.evaluate(
+            """
+            () => {
+              window.__closingMonitorSocket = wsMonitor;
+              wsMonitor.close();
+              connectMonitorWS();
+              window.__replacementMonitorSocket = wsMonitor;
+            }
+            """
+        )
+        page.wait_for_function(
+            "window.__replacementMonitorSocket.readyState === WebSocket.OPEN"
+        )
+        page.wait_for_function(
+            "window.__closingMonitorSocket.readyState === WebSocket.CLOSED"
+        )
+
+        assert page.evaluate("wsMonitor === window.__replacementMonitorSocket") is True
+
+
+def test_monitor_page_reentry_cancels_backoff_and_connects_immediately(live_server):
+    base_url, _fake = live_server
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.get_by_role("button", name="弹幕监控").click()
+        page.wait_for_function("wsMonitor && wsMonitor.readyState === WebSocket.OPEN")
+
+        page.evaluate(
+            """
+            () => {
+              monitorReconnectAttempt = MONITOR_RECONNECT_DELAYS.length - 1;
+              wsMonitor.close();
+            }
+            """
+        )
+        page.wait_for_function("monitorReconnectTimer !== null")
+
+        page.get_by_role("button", name="基本配置").click()
+        assert page.evaluate("monitorReconnectTimer") is None
+
+        page.get_by_role("button", name="弹幕监控").click()
+        page.wait_for_function(
+            "wsMonitor && wsMonitor.readyState === WebSocket.OPEN", timeout=3000
+        )
+
+
+def test_stopping_bot_cancels_pending_monitor_reconnect(live_server):
+    base_url, _fake = live_server
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.get_by_role("button", name="弹幕监控").click()
+        page.wait_for_function("wsMonitor && wsMonitor.readyState === WebSocket.OPEN")
+
+        page.evaluate("wsMonitor.close()")
+        page.wait_for_function("monitorReconnectTimer !== null")
+        page.evaluate("stopBot()")
+
+        assert page.evaluate("monitorReconnectTimer") is None
+        page.wait_for_timeout(1500)
+        assert page.evaluate("wsMonitor") is None
+
+
+def test_stopping_bot_cancels_reconnect_scheduled_during_stop_request(live_server):
+    base_url, _fake = live_server
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.get_by_role("button", name="弹幕监控").click()
+        page.wait_for_function("wsMonitor && wsMonitor.readyState === WebSocket.OPEN")
+
+        page.evaluate(
+            """
+            async () => {
+              const nativeFetch = window.fetch.bind(window);
+              window.fetch = async (resource, options) => {
+                if (resource === '/api/bot/stop') {
+                  await new Promise(resolve => setTimeout(resolve, 100));
+                }
+                return nativeFetch(resource, options);
+              };
+              window.__stoppingMonitorSocket = wsMonitor;
+              wsMonitor.close();
+              await stopBot();
+            }
+            """
+        )
+        page.wait_for_function(
+            "window.__stoppingMonitorSocket.readyState === WebSocket.CLOSED"
+        )
+        page.wait_for_timeout(1500)
+
+        assert page.evaluate("monitorReconnectTimer") is None
+        assert page.evaluate("wsMonitor") is None
+
+
 def test_asr_javascript_stays_isolated_and_uses_safe_subtitle_nodes():
     source = Path("web_bot/static/js/app.js").read_text(encoding="utf-8")
     start = source.index("async function startAsr()")
@@ -524,6 +675,66 @@ def test_asr_nav_keeps_an_accessible_name_when_collapsed(live_server):
         page.goto(base_url, wait_until="domcontentloaded")
 
         expect(page.get_by_role("button", name="语音字幕")).to_be_visible()
+
+
+def test_asr_language_menu_is_not_clipped_by_the_settings_card(live_server):
+    base_url, _fake = live_server
+    with sync_playwright() as playwright, _local_browser_session(
+        playwright, viewport={"width": 1600, "height": 900}
+    ) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.get_by_role("button", name="语音字幕").click()
+
+        page.locator(
+            "#asr-language + .custom-select .custom-select-trigger"
+        ).click()
+        last_option = page.locator(
+            "#asr-language + .custom-select .custom-select-option"
+        ).last
+        geometry = last_option.evaluate(
+            """
+            option => {
+              const optionRect = option.getBoundingClientRect();
+              const cardRect = option.closest('.asr-settings').getBoundingClientRect();
+              const hit = document.elementFromPoint(
+                optionRect.left + optionRect.width / 2,
+                optionRect.top + optionRect.height / 2
+              );
+              return {
+                cardBottom: cardRect.bottom,
+                optionBottom: optionRect.bottom,
+                optionReceivesPointer: hit === option || option.contains(hit),
+              };
+            }
+            """
+        )
+
+        assert geometry["optionBottom"] > geometry["cardBottom"]
+        assert geometry["optionReceivesPointer"] is True
+
+
+def test_shared_footer_contains_ai_and_intellectual_property_notices(live_server):
+    base_url, _fake = live_server
+    with sync_playwright() as playwright, _local_browser_session(
+        playwright, viewport={"width": 1600, "height": 900}
+    ) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
+
+        footer = page.locator(".site-footer")
+        expect(footer).to_contain_text("使用免责声明")
+        expect(footer).to_contain_text("AI 使用提醒")
+        expect(footer).to_contain_text("专利与知识产权")
+        page.evaluate(
+            """
+            () => {
+              const main = document.querySelector('.main');
+              main.scrollTop = main.scrollHeight;
+            }
+            """
+        )
+        expect(footer).to_be_in_viewport()
 
 
 def test_asr_subtitle_page_controls_stream_bound_and_xss_safe(live_server):
