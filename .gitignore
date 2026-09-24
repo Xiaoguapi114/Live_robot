@@ -7,8 +7,7 @@ playwright-report/
 .worktrees/
 .claude/settings.local.json
 live_robot_config.json
-/docs/
-/output/
+docs/
 /pipi_live_chat_memories/
 /uvicorn-ui-check*.tmp
 /.idea/
