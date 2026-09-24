@@ -132,14 +132,6 @@ Live_robot/
 
 ## 测试
 
-运行完整测试前，先安装 Playwright 使用的 Chromium：
-
-```powershell
-conda activate live-robot-asr
-python -m playwright install chromium
-python -m pytest -q
-```
-
 只修改普通 Python 逻辑时，也可以先运行对应目录或单个测试文件，例如：
 
 ```powershell
