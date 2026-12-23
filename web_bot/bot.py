@@ -23,6 +23,7 @@ import websockets
 from openai import AsyncOpenAI
 
 from web_bot import credential_store
+from web_bot.asr import options as asr_options
 from web_bot.bili_emoticons import (
     BILI_EMOTICON_PROMPT_TEXT,
     BILI_EMOTICON_RE,
@@ -99,6 +100,19 @@ SEND_JITTER_SEC = 10
 MAX_BACKOFF_SEC = 10 * 60
 ENABLE_VOICE_MENTION_REPLY = False
 VOICE_REPLY_MIN_GAP_SEC = 15
+VOICE_TRIGGER_ALIASES = []
+VOICE_FUZZY_MATCH = True
+
+ASR_ROOM_ID = 0
+ASR_LANGUAGE = "zh"
+ASR_MODEL = "turbo"
+ASR_COMPUTE_TYPE = "float16"
+ASR_SEGMENTATION_MODE = "vad"
+ASR_AUDIO_ENHANCE = True
+ASR_INITIAL_PROMPT = ""
+ASR_HOTWORDS = ""
+ASR_VAD_SILENCE_MS = 600
+ASR_CONTEXT_CARRY = True
 
 MEMORY_LIMIT = 20
 ENABLE_PERSISTENT_CHAT_MEMORY = True
@@ -157,6 +171,8 @@ def _as_bool(value, default: bool) -> bool:
 
 
 def _as_int(value, default: int, *, minimum: Optional[int] = None) -> int:
+    if isinstance(value, bool):
+        return default
     try:
         number = int(value)
     except (TypeError, ValueError):
@@ -164,6 +180,17 @@ def _as_int(value, default: int, *, minimum: Optional[int] = None) -> int:
     if minimum is not None:
         number = max(minimum, number)
     return number
+
+
+def _normalize_optional_room_id(value, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value if value > 0 else 0
+    text = str(value).strip()
+    if not text or text == "0":
+        return 0
+    return normalize_room_id(text, default)
 
 
 def normalize_room_id(value, default: int = ROOM_ID) -> int:
@@ -213,6 +240,116 @@ def normalize_voice_reply_enabled(value=False) -> bool:
 def normalize_voice_reply_min_gap(value=15) -> int:
     if type(value) is not int or not 1 <= value <= 600:
         raise ValueError("voice_reply_min_gap_sec 必须是 1 到 600 的整数。")
+    return value
+
+
+def normalize_voice_fuzzy_match(value=True) -> bool:
+    if type(value) is not bool:
+        raise ValueError("voice_fuzzy_match 必须是布尔值。")
+    return value
+
+
+def normalize_voice_trigger_aliases(value="") -> str:
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        if any(not isinstance(item, str) for item in value):
+            raise ValueError("voice_trigger_aliases 必须是字符串或字符串列表。")
+        return ", ".join(_as_string_list(value, []))
+    if isinstance(value, str):
+        return ", ".join(_as_string_list(value, []))
+    raise ValueError("voice_trigger_aliases 必须是字符串或字符串列表。")
+
+
+_FALLBACK_ASR_MODELS = frozenset({"turbo", "large-v3", "medium", "small"})
+_FALLBACK_ASR_COMPUTE_TYPES = frozenset({"float16", "int8_float16", "int8"})
+_FALLBACK_ASR_SEGMENTATION_MODES = frozenset({"vad", "fixed"})
+
+
+def normalize_asr_language_option(value="zh") -> str:
+    return asr_options.normalize_asr_language(value)
+
+
+def normalize_asr_initial_prompt_option(value="") -> str:
+    return asr_options.normalize_initial_prompt(value)
+
+
+def normalize_asr_model_option(value="turbo") -> str:
+    fn = getattr(asr_options, "normalize_asr_model", None)
+    if callable(fn):
+        return fn(value)
+    allowed = getattr(asr_options, "ALLOWED_ASR_MODELS", _FALLBACK_ASR_MODELS)
+    if not isinstance(value, str) or value not in allowed:
+        raise asr_options.AsrOptionError("invalid_model", "ASR model is invalid")
+    return value
+
+
+def normalize_asr_compute_type_option(value="float16") -> str:
+    fn = getattr(asr_options, "normalize_asr_compute_type", None)
+    if callable(fn):
+        return fn(value)
+    allowed = getattr(asr_options, "ALLOWED_ASR_COMPUTE_TYPES", _FALLBACK_ASR_COMPUTE_TYPES)
+    if not isinstance(value, str) or value not in allowed:
+        raise asr_options.AsrOptionError("invalid_compute_type", "ASR compute type is invalid")
+    return value
+
+
+def normalize_asr_segmentation_mode_option(value="vad") -> str:
+    fn = getattr(asr_options, "normalize_asr_segmentation_mode", None)
+    if callable(fn):
+        return fn(value)
+    allowed = getattr(
+        asr_options, "ALLOWED_ASR_SEGMENTATION_MODES", _FALLBACK_ASR_SEGMENTATION_MODES
+    )
+    if not isinstance(value, str) or value not in allowed:
+        raise asr_options.AsrOptionError(
+            "invalid_segmentation_mode", "ASR segmentation mode is invalid"
+        )
+    return value
+
+
+def normalize_asr_hotwords_option(value="") -> str:
+    fn = getattr(asr_options, "normalize_asr_hotwords", None)
+    if callable(fn):
+        return fn(value)
+    if not isinstance(value, str):
+        raise asr_options.AsrOptionError("invalid_hotwords", "ASR hotwords is invalid")
+    hotwords = value.strip()
+    if len(hotwords) > 500:
+        raise asr_options.AsrOptionError("invalid_hotwords", "ASR hotwords is too long")
+    return hotwords
+
+
+def normalize_asr_audio_enhance_option(value=True) -> bool:
+    fn = getattr(asr_options, "normalize_asr_audio_enhance", None)
+    if callable(fn):
+        return fn(value)
+    if type(value) is not bool:
+        raise asr_options.AsrOptionError(
+            "invalid_audio_enhance", "ASR audio_enhance must be a boolean"
+        )
+    return value
+
+
+def normalize_asr_vad_silence_ms_option(value=600) -> int:
+    fn = getattr(asr_options, "normalize_asr_vad_silence_ms", None)
+    if callable(fn):
+        return fn(value)
+    if type(value) is not int or not 200 <= value <= 3000:
+        raise asr_options.AsrOptionError(
+            "invalid_vad_silence_ms", "ASR vad_silence_ms must be between 200 and 3000"
+        )
+    return value
+
+
+def normalize_asr_context_carry_option(value=True) -> bool:
+    fn = getattr(asr_options, "normalize_asr_context_carry", None)
+    if callable(fn):
+        return fn(value)
+    if type(value) is not bool:
+        raise asr_options.AsrOptionError(
+            "invalid_context_carry", "ASR context_carry must be a boolean"
+        )
     return value
 
 
@@ -305,6 +442,18 @@ def get_config_dict() -> dict:
         "persona_user_prompt": DEFAULT_PERSONA_USER_PROMPT,
         "enable_voice_mention_reply": False,
         "voice_reply_min_gap_sec": 15,
+        "asr_room_id": 0,
+        "asr_language": "zh",
+        "asr_model": "turbo",
+        "asr_compute_type": "float16",
+        "asr_segmentation_mode": "vad",
+        "asr_audio_enhance": True,
+        "asr_initial_prompt": "",
+        "asr_hotwords": "",
+        "asr_vad_silence_ms": 600,
+        "asr_context_carry": True,
+        "voice_trigger_aliases": "",
+        "voice_fuzzy_match": True,
     }
     path = _config_path()
     if not os.path.exists(path):
@@ -348,8 +497,59 @@ def save_config_dict(cfg: dict) -> None:
     cfg["voice_reply_min_gap_sec"] = normalize_voice_reply_min_gap(
         cfg.get("voice_reply_min_gap_sec", 15)
     )
+    cfg["voice_fuzzy_match"] = normalize_voice_fuzzy_match(
+        cfg.get("voice_fuzzy_match", True)
+    )
+    cfg["voice_trigger_aliases"] = normalize_voice_trigger_aliases(
+        cfg.get("voice_trigger_aliases", "")
+    )
+    cfg["asr_room_id"] = _normalize_optional_room_id(cfg.get("asr_room_id", 0), 0)
+    cfg["asr_language"] = normalize_asr_language_option(cfg.get("asr_language", "zh"))
+    cfg["asr_model"] = normalize_asr_model_option(cfg.get("asr_model", "turbo"))
+    cfg["asr_compute_type"] = normalize_asr_compute_type_option(
+        cfg.get("asr_compute_type", "float16")
+    )
+    cfg["asr_segmentation_mode"] = normalize_asr_segmentation_mode_option(
+        cfg.get("asr_segmentation_mode", "vad")
+    )
+    cfg["asr_audio_enhance"] = normalize_asr_audio_enhance_option(
+        cfg.get("asr_audio_enhance", True)
+    )
+    cfg["asr_initial_prompt"] = normalize_asr_initial_prompt_option(
+        cfg.get("asr_initial_prompt", "")
+    )
+    cfg["asr_hotwords"] = normalize_asr_hotwords_option(cfg.get("asr_hotwords", ""))
+    cfg["asr_vad_silence_ms"] = normalize_asr_vad_silence_ms_option(
+        cfg.get("asr_vad_silence_ms", 600)
+    )
+    cfg["asr_context_carry"] = normalize_asr_context_carry_option(
+        cfg.get("asr_context_carry", True)
+    )
     if "room_id" in cfg:
         cfg["room_id"] = normalize_room_id(cfg.get("room_id"), ROOM_ID)
+
+    int_fields = (
+        ("deepseek_timeout_sec", DEEPSEEK_TIMEOUT_SEC, 5),
+        ("deepseek_max_tokens", DEEPSEEK_MAX_TOKENS, 64),
+        ("trigger_new_danmaku_count", TRIGGER_NEW_DANMAKU_COUNT, 1),
+        ("use_latest_n_danmaku", USE_LATEST_N_DANMAKU, 1),
+        ("send_min_gap_sec", SEND_MIN_GAP_SEC, 0),
+        ("send_jitter_sec", SEND_JITTER_SEC, 0),
+        ("max_backoff_sec", MAX_BACKOFF_SEC, 0),
+        ("memory_limit", MEMORY_LIMIT, 1),
+        ("max_chat_memory_lines_for_prompt", MAX_CHAT_MEMORY_LINES_FOR_PROMPT, 1),
+        ("max_chat_memory_chars_for_prompt", MAX_CHAT_MEMORY_CHARS_FOR_PROMPT, 1000),
+        ("min_reply_chars", MIN_REPLY_CHARS, 1),
+    )
+    for field_name, default_val, minimum in int_fields:
+        if field_name in cfg:
+            cfg[field_name] = _as_int(cfg.get(field_name), default_val, minimum=minimum)
+    if "max_reply_chars" in cfg:
+        min_chars = cfg.get("min_reply_chars", MIN_REPLY_CHARS)
+        cfg["max_reply_chars"] = _as_int(
+            cfg.get("max_reply_chars"), MAX_REPLY_CHARS, minimum=min_chars
+        )
+
     cfg = _config_without_api_keys(cfg)
     _write_config_file(cfg)
 
@@ -420,6 +620,10 @@ def apply_config(cfg: dict) -> None:
     global SEND_MIN_GAP_SEC, SEND_JITTER_SEC
     global MAX_BACKOFF_SEC, MEMORY_LIMIT, ENABLE_PERSISTENT_CHAT_MEMORY
     global ENABLE_VOICE_MENTION_REPLY, VOICE_REPLY_MIN_GAP_SEC
+    global VOICE_TRIGGER_ALIASES, VOICE_FUZZY_MATCH
+    global ASR_ROOM_ID, ASR_LANGUAGE, ASR_MODEL, ASR_COMPUTE_TYPE
+    global ASR_SEGMENTATION_MODE, ASR_AUDIO_ENHANCE, ASR_INITIAL_PROMPT
+    global ASR_HOTWORDS, ASR_VAD_SILENCE_MS, ASR_CONTEXT_CARRY
     global CHAT_MEMORY_DIR, MAX_CHAT_MEMORY_LINES_FOR_PROMPT, MAX_CHAT_MEMORY_CHARS_FOR_PROMPT
     global MIN_REPLY_CHARS, MAX_REPLY_CHARS
     global BOT_NAME, BOT_MENTION_NAMES, IGNORED_KEYWORDS, IGNORE_SELF_DANMAKU
@@ -430,6 +634,34 @@ def apply_config(cfg: dict) -> None:
     )
     voice_reply_min_gap = normalize_voice_reply_min_gap(
         cfg.get("voice_reply_min_gap_sec", 15)
+    )
+    voice_fuzzy_match = normalize_voice_fuzzy_match(
+        cfg.get("voice_fuzzy_match", True)
+    )
+    voice_trigger_aliases_text = normalize_voice_trigger_aliases(
+        cfg.get("voice_trigger_aliases", "")
+    )
+    asr_room_id = _normalize_optional_room_id(cfg.get("asr_room_id", 0), 0)
+    asr_language = normalize_asr_language_option(cfg.get("asr_language", "zh"))
+    asr_model = normalize_asr_model_option(cfg.get("asr_model", "turbo"))
+    asr_compute_type = normalize_asr_compute_type_option(
+        cfg.get("asr_compute_type", "float16")
+    )
+    asr_segmentation_mode = normalize_asr_segmentation_mode_option(
+        cfg.get("asr_segmentation_mode", "vad")
+    )
+    asr_audio_enhance = normalize_asr_audio_enhance_option(
+        cfg.get("asr_audio_enhance", True)
+    )
+    asr_initial_prompt = normalize_asr_initial_prompt_option(
+        cfg.get("asr_initial_prompt", "")
+    )
+    asr_hotwords = normalize_asr_hotwords_option(cfg.get("asr_hotwords", ""))
+    asr_vad_silence_ms = normalize_asr_vad_silence_ms_option(
+        cfg.get("asr_vad_silence_ms", 600)
+    )
+    asr_context_carry = normalize_asr_context_carry_option(
+        cfg.get("asr_context_carry", True)
     )
 
     api_key_profiles = _normalize_api_key_profiles(cfg.get("api_key_profiles", []))
@@ -461,6 +693,19 @@ def apply_config(cfg: dict) -> None:
     MAX_BACKOFF_SEC = _as_int(cfg.get("max_backoff_sec"), MAX_BACKOFF_SEC, minimum=0)
     ENABLE_VOICE_MENTION_REPLY = voice_reply_enabled
     VOICE_REPLY_MIN_GAP_SEC = voice_reply_min_gap
+    VOICE_TRIGGER_ALIASES = _as_string_list(voice_trigger_aliases_text, [])
+    VOICE_FUZZY_MATCH = voice_fuzzy_match
+
+    ASR_ROOM_ID = asr_room_id
+    ASR_LANGUAGE = asr_language
+    ASR_MODEL = asr_model
+    ASR_COMPUTE_TYPE = asr_compute_type
+    ASR_SEGMENTATION_MODE = asr_segmentation_mode
+    ASR_AUDIO_ENHANCE = asr_audio_enhance
+    ASR_INITIAL_PROMPT = asr_initial_prompt
+    ASR_HOTWORDS = asr_hotwords
+    ASR_VAD_SILENCE_MS = asr_vad_silence_ms
+    ASR_CONTEXT_CARRY = asr_context_carry
 
     MEMORY_LIMIT = _as_int(cfg.get("memory_limit"), MEMORY_LIMIT, minimum=1)
     ENABLE_PERSISTENT_CHAT_MEMORY = _as_bool(cfg.get("enable_persistent_chat_memory"), ENABLE_PERSISTENT_CHAT_MEMORY)
@@ -1280,165 +1525,185 @@ async def ai_loop(real_room_id: int, bot: LiveBot):
 async def danmaku_loop(room_id_any: int, bot: LiveBot):
     session = requests.Session()
     session.headers.update({"User-Agent": UA, "Cookie": COOKIE_RAW})
+    try:
+        real_room_id = await run_blocking(get_real_room_id, session, int(room_id_any))
 
-    real_room_id = get_real_room_id(session, int(room_id_any))
-    danmu = get_danmaku_info(session, real_room_id)
-    token = danmu["token"]
-    host_list = danmu["host_list"]
+        room_display = str(real_room_id)
+        if str(room_id_any) != room_display:
+            room_display = f"{room_id_any}（真实房间 {real_room_id}）"
+        _emit_system(f"机器人启动成功！正在监听直播间 {room_display}...", "success")
+        _emit_system(
+            f"[DeepSeek] model={DEEPSEEK_MODEL}, thinking={DEEPSEEK_THINKING_ENABLED}, "
+            f"effort={DEEPSEEK_REASONING_EFFORT}, timeout={DEEPSEEK_TIMEOUT_SEC}s",
+            "info"
+        )
 
-    room_display = str(real_room_id)
-    if str(room_id_any) != room_display:
-        room_display = f"{room_id_any}（真实房间 {real_room_id}）"
-    _emit_system(f"机器人启动成功！正在监听直播间 {room_display}...", "success")
-    _emit_system(f"[调试] host_list 数量: {len(host_list)}", "info")
-    _emit_system(
-        f"[DeepSeek] model={DEEPSEEK_MODEL}, thinking={DEEPSEEK_THINKING_ENABLED}, "
-        f"effort={DEEPSEEK_REASONING_EFFORT}, timeout={DEEPSEEK_TIMEOUT_SEC}s",
-        "info"
-    )
+        headers = {
+            "User-Agent": UA,
+            "Origin": "https://live.bilibili.com",
+            "Referer": f"https://live.bilibili.com/{real_room_id}",
+        }
 
-    headers = {
-        "User-Agent": UA,
-        "Origin": "https://live.bilibili.com",
-        "Referer": f"https://live.bilibili.com/{real_room_id}",
-    }
+        async def heartbeat(ws):
+            await asyncio.sleep(1)
+            while True:
+                try:
+                    await ws.send(pack_ws(b"", 2))
+                except Exception:
+                    return
+                await asyncio.sleep(30)
 
-    async def heartbeat(ws):
-        await asyncio.sleep(1)
         while True:
             try:
-                await ws.send(pack_ws(b"", 2))
-            except Exception:
-                return
-            await asyncio.sleep(30)
-
-    while True:
-        random.shuffle(host_list)
-        connected = False
-
-        for h in host_list:
-            host = h.get("host")
-            if not host:
+                danmu = await run_blocking(get_danmaku_info, session, real_room_id)
+                token = danmu["token"]
+                host_list = list(danmu.get("host_list") or [])
+                if not host_list:
+                    raise RuntimeError("getDanmuInfo 未返回可用节点 host_list")
+                _emit_system(f"[调试] host_list 数量: {len(host_list)}", "info")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                _emit_system(f"[WS] 获取弹幕连接信息失败，10秒后重试：{repr(e)}", "error")
+                await asyncio.sleep(10)
                 continue
-            wss_port = h.get("wss_port") or 443
-            ws_port = h.get("ws_port") or h.get("port") or 80
-            candidates = [f"wss://{host}:{wss_port}/sub", f"ws://{host}:{ws_port}/sub"]
 
-            for ws_url in candidates:
-                ws = None
-                hb_task = None
-                try:
-                    _emit_system(f"[尝试连接] {ws_url}", "info")
-                    ws = await connect_bili_ws(ws_url, headers)
+            random.shuffle(host_list)
+            connected = False
 
-                    uid = int(COOKIE_DICT.get("DedeUserID") or 0)
-                    buvid = COOKIE_DICT.get("buvid3") or COOKIE_DICT.get("buvid4") or ""
-                    auth_body = json.dumps({
-                        "uid": uid,
-                        "roomid": real_room_id,
-                        "protover": 2,
-                        "platform": "web",
-                        "type": 2,
-                        "key": token,
-                        "buvid": buvid,
-                    }).encode("utf-8")
-
-                    await ws.send(pack_ws(auth_body, 7))
-                    hb_task = asyncio.create_task(heartbeat(ws))
-
-                    authed = False
-                    start = time.time()
-                    while time.time() - start < 3:
-                        msg = await ws.recv()
-                        if not isinstance(msg, (bytes, bytearray)):
-                            continue
-                        for ver, op, body in unpack_ws(msg):
-                            if op == 8:
-                                _emit_system(f"[WS] 认证成功 op=8 节点: {ws_url}", "success")
-                                authed = True
-                                break
-                        if authed:
-                            break
-
-                    if not authed:
-                        _emit_system(f"[WS] 未收到 op=8，判定失败：{ws_url}", "warning")
-                        continue
-
-                    connected = True
-
-                    async for message in ws:
-                        if not isinstance(message, (bytes, bytearray)):
-                            continue
-                        for ver, op, body in unpack_ws(message):
-                            if op != 5:
-                                continue
-                            if ver == 2:
-                                try:
-                                    body = zlib.decompress(body)
-                                except Exception:
-                                    continue
-                            inner_packets = unpack_ws(body) if ver == 2 else [(ver, op, body)]
-                            for _, _, inner_body in inner_packets:
-                                try:
-                                    j = json.loads(inner_body.decode("utf-8", errors="ignore"))
-                                except Exception:
-                                    continue
-                                cmd = j.get("cmd", "")
-                                if not cmd.startswith("DANMU_MSG"):
-                                    continue
-
-                                info = j.get("info", [])
-                                msg_text = info[1] if len(info) > 1 else ""
-                                uname = ""
-                                if len(info) > 2 and isinstance(info[2], list) and len(info[2]) > 1:
-                                    uname = info[2][1]
-
-                                if not (uname and msg_text):
-                                    continue
-
-                                if IGNORE_SELF_DANMAKU and uname == BOT_NAME:
-                                    _emit("danmaku", {"user": uname, "text": msg_text, "kind": "self"})
-                                    continue
-
-                                bot.add_chat_memory(uname, msg_text, kind="danmaku")
-
-                                if should_ignore_msg(msg_text):
-                                    _emit("danmaku", {"user": uname, "text": msg_text, "kind": "ignored"})
-                                    continue
-
-                                print(f"[{uname}]: {msg_text}")
-
-                                if is_mention_to_bot(msg_text):
-                                    cleaned = remove_bot_mention(msg_text)
-                                    bot.put_mention(uname, cleaned)
-                                    _emit("danmaku", {"user": uname, "text": msg_text, "kind": "mention"})
-                                    continue
-
-                                bot.recv_counter += 1
-                                bot.danmaku_buffer.append(f"{uname}：{msg_text}")
-                                _emit("danmaku", {"user": uname, "text": msg_text, "kind": "normal"})
-
-                except Exception as e:
-                    _emit_system(f"[WS断开/错误] url={ws_url} err={repr(e)}", "error")
+            for h in host_list:
+                host = h.get("host")
+                if not host:
                     continue
-                finally:
-                    if hb_task:
-                        hb_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await hb_task
-                    if ws:
-                        with contextlib.suppress(Exception):
-                            await ws.close()
+                wss_port = h.get("wss_port") or 443
+                ws_port = h.get("ws_port") or h.get("port") or 80
+                candidates = [f"wss://{host}:{wss_port}/sub", f"ws://{host}:{ws_port}/sub"]
 
-            if connected:
-                break
+                for ws_url in candidates:
+                    ws = None
+                    hb_task = None
+                    try:
+                        _emit_system(f"[尝试连接] {ws_url}", "info")
+                        ws = await connect_bili_ws(ws_url, headers)
 
-        if not connected:
-            _emit_system("[WS] 全节点失败，10秒后重试...", "error")
-            await asyncio.sleep(10)
-        else:
-            _emit_system("[WS] 连接断开，5秒后重连...", "warning")
-            await asyncio.sleep(5)
+                        uid = int(COOKIE_DICT.get("DedeUserID") or 0)
+                        buvid = COOKIE_DICT.get("buvid3") or COOKIE_DICT.get("buvid4") or ""
+                        auth_body = json.dumps({
+                            "uid": uid,
+                            "roomid": real_room_id,
+                            "protover": 2,
+                            "platform": "web",
+                            "type": 2,
+                            "key": token,
+                            "buvid": buvid,
+                        }).encode("utf-8")
+
+                        await ws.send(pack_ws(auth_body, 7))
+                        hb_task = asyncio.create_task(heartbeat(ws))
+
+                        authed = False
+                        start = time.time()
+                        while time.time() - start < 3:
+                            msg = await ws.recv()
+                            if not isinstance(msg, (bytes, bytearray)):
+                                continue
+                            for ver, op, body in unpack_ws(msg):
+                                if op == 8:
+                                    _emit_system(f"[WS] 认证成功 op=8 节点: {ws_url}", "success")
+                                    authed = True
+                                    break
+                            if authed:
+                                break
+
+                        if not authed:
+                            _emit_system(f"[WS] 未收到 op=8，判定失败：{ws_url}", "warning")
+                            continue
+
+                        connected = True
+
+                        async for message in ws:
+                            if not isinstance(message, (bytes, bytearray)):
+                                continue
+                            for ver, op, body in unpack_ws(message):
+                                if op != 5:
+                                    continue
+                                if ver == 2:
+                                    try:
+                                        body = zlib.decompress(body)
+                                    except Exception:
+                                        continue
+                                inner_packets = unpack_ws(body) if ver == 2 else [(ver, op, body)]
+                                for _, _, inner_body in inner_packets:
+                                    try:
+                                        j = json.loads(inner_body.decode("utf-8", errors="ignore"))
+                                    except Exception:
+                                        continue
+                                    cmd = j.get("cmd", "")
+                                    if not cmd.startswith("DANMU_MSG"):
+                                        continue
+
+                                    info = j.get("info", [])
+                                    msg_text = info[1] if len(info) > 1 else ""
+                                    uname = ""
+                                    if len(info) > 2 and isinstance(info[2], list) and len(info[2]) > 1:
+                                        uname = info[2][1]
+
+                                    if not (uname and msg_text):
+                                        continue
+
+                                    if IGNORE_SELF_DANMAKU and uname == BOT_NAME:
+                                        _emit("danmaku", {"user": uname, "text": msg_text, "kind": "self"})
+                                        continue
+
+                                    bot.add_chat_memory(uname, msg_text, kind="danmaku")
+
+                                    if should_ignore_msg(msg_text):
+                                        _emit("danmaku", {"user": uname, "text": msg_text, "kind": "ignored"})
+                                        continue
+
+                                    print(f"[{uname}]: {msg_text}")
+
+                                    if is_mention_to_bot(msg_text):
+                                        cleaned = remove_bot_mention(msg_text)
+                                        bot.put_mention(uname, cleaned)
+                                        _emit("danmaku", {"user": uname, "text": msg_text, "kind": "mention"})
+                                        continue
+
+                                    bot.recv_counter += 1
+                                    bot.danmaku_buffer.append(f"{uname}：{msg_text}")
+                                    _emit("danmaku", {"user": uname, "text": msg_text, "kind": "normal"})
+
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        _emit_system(f"[WS断开/错误] url={ws_url} err={repr(e)}", "error")
+                        if connected:
+                            break
+                        continue
+                    finally:
+                        if hb_task:
+                            hb_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await hb_task
+                        if ws:
+                            with contextlib.suppress(Exception):
+                                await ws.close()
+
+                    if connected:
+                        break
+
+                if connected:
+                    break
+
+            if not connected:
+                _emit_system("[WS] 全节点失败，10秒后重试...", "error")
+                await asyncio.sleep(10)
+            else:
+                _emit_system("[WS] 连接断开，5秒后重连...", "warning")
+                await asyncio.sleep(5)
+    finally:
+        with contextlib.suppress(Exception):
+            session.close()
 
 
 # ======================== 初始化 ========================

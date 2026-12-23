@@ -149,7 +149,13 @@ def test_put_latest_drops_oldest_when_capacity_two():
 @pytest.mark.parametrize(
     ("options", "expected_language", "expected_prompt"),
     [
-        ({}, "zh", None),
+        ({}, "zh", worker.ZH_SIMPLIFIED_PROMPT),
+        (
+            {"language": "zh", "initial_prompt": "  主播名：皮皮酱  "},
+            "zh",
+            f"{worker.ZH_SIMPLIFIED_PROMPT} 主播名：皮皮酱",
+        ),
+        ({"language": "zh", "initial_prompt": "請使用繁體中文"}, "zh", "請使用繁體中文"),
         ({"language": "ja", "initial_prompt": "  初音未来  "}, "ja", "初音未来"),
         ({"language": "en", "initial_prompt": "VTuber names"}, "en", "VTuber names"),
         ({"language": "auto"}, None, None),
@@ -220,6 +226,9 @@ def test_run_session_loads_once_and_transcribes_normalized_pcm(
         "condition_on_previous_text": False,
         "word_timestamps": False,
         "initial_prompt": expected_prompt,
+        "compression_ratio_threshold": 2.2,
+        "repetition_penalty": 1.08,
+        "no_repeat_ngram_size": 3,
     }
 
     assert [(message["type"], message["data"].get("state")) for message in emitted] == [
@@ -229,7 +238,9 @@ def test_run_session_loads_once_and_transcribes_normalized_pcm(
         ("transcript", None),
         ("stopped", None),
     ]
+    assert emitted[0]["data"]["model"] == "turbo"
     assert emitted[2]["data"]["real_room_id"] == 456
+    assert emitted[2]["data"]["model"] == "turbo"
     assert emitted[3]["data"]["text"] == "你好世界"
     assert emitted[3]["data"]["room_id"] == 123
     assert process.terminated and process.waited
@@ -611,4 +622,252 @@ def test_malformed_post_start_control_sets_protocol_error_terminal_reason():
         "version": 1,
         "type": "stopped",
         "data": {"reason": "worker_protocol_error"},
+    }
+
+
+def test_ffmpeg_args_insert_audio_enhance_filter_without_changing_output_tail():
+    stream_url = "https://cdn.invalid/live.flv?token=x"
+    args = build_ffmpeg_args(
+        "ffmpeg",
+        stream_url,
+        "https://live.bilibili.com/123",
+        audio_enhance=True,
+    )
+
+    input_index = args.index("-i")
+    vn_index = args.index("-vn")
+    af_index = args.index("-af")
+    assert input_index < af_index < vn_index
+    assert args[af_index + 1] == worker.AUDIO_ENHANCE_FILTER
+    assert args[-10:] == [
+        "-vn",
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        "-ar",
+        "16000",
+        "-ac",
+        "1",
+        "pipe:1",
+    ]
+
+
+def test_default_model_factory_falls_back_to_int8_float16_on_compute_type_error(
+    monkeypatch,
+):
+    import faster_whisper
+
+    calls = []
+
+    class FakeWhisperModel:
+        def __init__(self, model, device=None, compute_type=None):
+            calls.append((model, device, compute_type))
+            if compute_type == "float16":
+                raise ValueError(
+                    "Requested float16 compute type, but device does not support efficient float16"
+                )
+
+    monkeypatch.setattr(faster_whisper, "WhisperModel", FakeWhisperModel)
+
+    model = worker.default_model_factory(
+        WorkerSettings(model="large-v3", device="cuda", compute_type="float16")
+    )
+
+    assert isinstance(model, FakeWhisperModel)
+    assert calls == [
+        ("large-v3", "cuda", "float16"),
+        ("large-v3", "cuda", "int8_float16"),
+    ]
+
+
+def test_transcribe_window_discards_high_compression_ratio_and_hallucinations():
+    emitted = []
+
+    class HallucinatingModel:
+        def transcribe(self, audio, **kwargs):
+            return [
+                SimpleNamespace(
+                    text="哈哈哈哈哈哈哈哈哈哈哈哈",
+                    avg_logprob=-0.3,
+                    no_speech_prob=0.1,
+                    compression_ratio=2.8,
+                ),
+                SimpleNamespace(
+                    text="请不吝点赞订阅转发打赏支持明镜与点点栏目",
+                    avg_logprob=-0.2,
+                    no_speech_prob=0.05,
+                    compression_ratio=1.1,
+                ),
+            ], None
+
+    succeeded = worker._transcribe_window(
+        HallucinatingModel(),
+        WorkerSettings(),
+        struct.pack("<h", 4096) * (16_000 * 6),
+        0,
+        123,
+        worker.TranscriptAccumulator(),
+        emitted.append,
+    )
+
+    assert succeeded is True
+    assert emitted == []
+
+
+def test_run_session_passes_settings_to_one_arg_model_factory_and_hotwords():
+    stop_event = threading.Event()
+    emitted = []
+    received_settings = []
+    transcribe_kwargs = []
+    ffmpeg_args = []
+    pcm = struct.pack("<h", 8192) * (16_000 * 6)
+
+    class HotwordModel:
+        def transcribe(self, audio, **kwargs):
+            transcribe_kwargs.append(kwargs)
+            stop_event.set()
+            return [SimpleNamespace(text="皮皮酱在直播")], None
+
+    def model_factory(settings):
+        received_settings.append(settings)
+        return HotwordModel()
+
+    run_session(
+        {
+            "room_id": 123,
+            "model": "large-v3",
+            "compute_type": "int8_float16",
+            "segmentation_mode": "fixed",
+            "audio_enhance": True,
+            "hotwords": "皮皮酱 原神",
+        },
+        stop_event,
+        emitted.append,
+        lambda room_id, cookie="": resolved_stream(),
+        lambda args: (ffmpeg_args.append(args), FakeProcess(pcm=pcm))[1],
+        model_factory,
+    )
+
+    assert len(received_settings) == 1
+    assert received_settings[0].model == "large-v3"
+    assert received_settings[0].compute_type == "int8_float16"
+    assert received_settings[0].hotwords == "皮皮酱 原神"
+    assert "-af" in ffmpeg_args[0]
+    assert transcribe_kwargs[0]["hotwords"] == "皮皮酱 原神"
+    status_models = [
+        message["data"].get("model")
+        for message in emitted
+        if message["type"] == "status"
+    ]
+    assert status_models and all(model == "large-v3" for model in status_models)
+
+
+def test_run_session_vad_mode_dynamic_timestamps_and_context_carry(monkeypatch):
+    from web_bot.asr.transcript import VAD_FRAME_SAMPLES, VadSpeechSegmenter
+
+    def energy_prob(frame: numpy.ndarray) -> float:
+        rms = float(numpy.sqrt(numpy.mean(numpy.square(frame))))
+        return 0.9 if rms > 0.05 else 0.05
+
+    monkeypatch.setattr(
+        worker,
+        "_create_segmenter",
+        lambda settings: VadSpeechSegmenter(
+            vad_silence_ms=settings.vad_silence_ms,
+            speech_prob_fn=energy_prob,
+        ),
+    )
+
+    silence = b"\x00\x00" * (12 * VAD_FRAME_SAMPLES)
+    speech_1 = struct.pack("<h", 8000) * (15 * VAD_FRAME_SAMPLES)
+    gap = b"\x00\x00" * (20 * VAD_FRAME_SAMPLES)
+    speech_2 = struct.pack("<h", 8000) * (15 * VAD_FRAME_SAMPLES)
+    tail = b"\x00\x00" * (20 * VAD_FRAME_SAMPLES)
+    pcm = silence + speech_1 + gap + speech_2 + tail
+
+    stop_event = threading.Event()
+    emitted = []
+    prompts_seen = []
+
+    class VadModel:
+        def transcribe(self, audio, **kwargs):
+            prompts_seen.append(kwargs["initial_prompt"])
+            assert kwargs["vad_filter"] is False
+            if len(prompts_seen) == 1:
+                return [
+                    SimpleNamespace(
+                        text="皮皮酱今天去打排位了",
+                        avg_logprob=-0.2,
+                        no_speech_prob=0.05,
+                        compression_ratio=1.1,
+                    )
+                ], None
+            stop_event.set()
+            return [
+                SimpleNamespace(
+                    text="接下来继续抽卡吧",
+                    avg_logprob=-0.25,
+                    no_speech_prob=0.05,
+                    compression_ratio=1.1,
+                )
+            ], None
+
+    run_session(
+        {
+            "room_id": 123,
+            "segmentation_mode": "vad",
+            "vad_silence_ms": 500,
+            "context_carry": True,
+            "initial_prompt": "主播名：皮皮酱",
+        },
+        stop_event,
+        emitted.append,
+        lambda room_id, cookie="": resolved_stream(),
+        lambda args: FakeProcess(pcm=pcm),
+        lambda settings: VadModel(),
+    )
+
+    transcripts = [m["data"] for m in emitted if m["type"] == "transcript"]
+    assert [item["text"] for item in transcripts] == [
+        "皮皮酱今天去打排位了",
+        "接下来继续抽卡吧",
+    ]
+    assert all(0 < item["end_ms"] - item["start_ms"] < 6000 for item in transcripts)
+    assert prompts_seen[0] == f"{worker.ZH_SIMPLIFIED_PROMPT} 主播名：皮皮酱"
+    assert prompts_seen[1] == (
+        f"{worker.ZH_SIMPLIFIED_PROMPT} 主播名：皮皮酱 皮皮酱今天去打排位了"
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "expected_code"),
+    [
+        ({"model": "base"}, "invalid_model"),
+        ({"compute_type": "float32"}, "invalid_compute_type"),
+        ({"segmentation_mode": "sliding"}, "invalid_segmentation_mode"),
+        ({"audio_enhance": "yes"}, "invalid_audio_enhance"),
+        ({"hotwords": "热" * 501}, "invalid_hotwords"),
+        ({"vad_silence_ms": 100}, "invalid_vad_silence_ms"),
+        ({"context_carry": 1}, "invalid_context_carry"),
+    ],
+)
+def test_invalid_new_asr_options_stop_before_external_dependencies(
+    options, expected_code
+):
+    emitted = []
+    run_session(
+        {"room_id": 123, **options},
+        threading.Event(),
+        emitted.append,
+        lambda *a, **kw: pytest.fail("must not resolve"),
+        lambda *a, **kw: pytest.fail("must not launch ffmpeg"),
+        lambda *a, **kw: pytest.fail("must not load model"),
+    )
+    assert emitted[0]["type"] == "error"
+    assert emitted[0]["data"]["code"] == expected_code
+    assert emitted[-1] == {
+        "version": 1,
+        "type": "stopped",
+        "data": {"reason": expected_code},
     }

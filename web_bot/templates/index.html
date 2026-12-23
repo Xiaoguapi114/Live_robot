@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Bilibili Live Bot</title>
 <link rel="icon" href="/static/logo/pipi.jpg">
-<link rel="stylesheet" href="/static/css/style.css?v=20260809-ui-footer">
+<link rel="stylesheet" href="/static/css/style.css?v=20261222-plain-options">
 </head>
 <body>
 
@@ -60,10 +60,20 @@
       </div>
     </div>
     <div class="sidebar-footer">
-      <div class="status-indicator" id="sidebar-status">
-        <span class="status-pulse"></span>
-        <span class="status-label">未启动</span>
+      <div class="sidebar-status-group">
+        <div class="status-indicator" id="sidebar-status" tabindex="0" title="点击前往弹幕监控" onclick="switchPage('monitor')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();switchPage('monitor');}">
+          <span class="status-pulse"></span>
+          <span class="status-label">未启动</span>
+        </div>
+        <div class="status-indicator status-indicator-asr" id="sidebar-asr-status" tabindex="0" title="点击前往语音字幕" onclick="switchPage('asr')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();switchPage('asr');}">
+          <span class="status-pulse" id="sidebar-asr-pulse"></span>
+          <span class="status-label" id="sidebar-asr-label">语音未启动</span>
+        </div>
       </div>
+      <button type="button" class="lite-motion-toggle" id="btn-lite-motion" aria-pressed="false" title="关闭背景漂移与全屏模糊，降低长时间挂机 GPU 占用" onclick="toggleLiteMotion()">
+        <span class="lite-motion-dot" aria-hidden="true"></span>
+        <span class="lite-motion-text">精简动效</span>
+      </button>
     </div>
   </aside>
 
@@ -78,7 +88,6 @@
           <span class="hero-portrait-fallback"></span>
         </div>
         <div class="hero-ribbon" aria-hidden="true">
-<!--          <span>waifu.im SFW</span>-->
           <strong>Live Companion</strong>
         </div>
       </div>
@@ -120,7 +129,6 @@
           <span class="hero-portrait-fallback"></span>
         </div>
         <div class="hero-ribbon" aria-hidden="true">
-<!--          <span>waifu.im SFW</span>-->
           <strong>Config Muse</strong>
         </div>
       </div>
@@ -180,10 +188,23 @@
             <input type="number" class="input" id="cfg-voice_reply_min_gap_sec" value="15" min="1" max="600">
           </div>
         </div>
+        <div class="field-row voice-config-row">
+          <div class="field">
+            <label class="field-label" for="cfg-voice_trigger_aliases">容易听错的叫法 · 逗号分隔</label>
+            <input type="text" class="input" id="cfg-voice_trigger_aliases" placeholder="例：皮皮将,屁屁酱,皮皮江（听成这些也算叫我）">
+          </div>
+          <div class="field voice-fuzzy-field">
+            <label class="checkbox-field" for="cfg-voice_fuzzy_match">
+              <input type="checkbox" id="cfg-voice_fuzzy_match">
+              <span>听错一两个音也能自动回应（推荐）</span>
+            </label>
+          </div>
+        </div>
       </div>
       <div class="actions">
         <button class="btn btn-accent" onclick="saveConfig()">保存配置</button>
-        <button class="btn btn-ghost" onclick="loadConfig()">加载配置</button>
+        <button class="btn btn-ghost" onclick="loadConfig({ force: true })">加载配置</button>
+        <span class="dirty-hint" data-dirty-hint hidden>● 有未保存修改</span>
       </div>
     </section>
 
@@ -231,7 +252,8 @@
       </div>
       <div class="actions">
         <button class="btn btn-accent" onclick="saveConfig()">保存配置</button>
-        <button class="btn btn-ghost" onclick="loadConfig()">加载配置</button>
+        <button class="btn btn-ghost" onclick="loadConfig({ force: true })">加载配置</button>
+        <span class="dirty-hint" data-dirty-hint hidden>● 有未保存修改</span>
       </div>
     </section>
 
@@ -245,7 +267,6 @@
           <span class="hero-portrait-fallback"></span>
         </div>
         <div class="hero-ribbon" aria-hidden="true">
-<!--          <span>waifu.im SFW</span>-->
           <strong>Strategy Mode</strong>
         </div>
       </div>
@@ -260,10 +281,10 @@
             </select>
           </div>
           <div class="field">
-            <label class="field-label">推理强度</label>
+            <label class="field-label">思考深度</label>
             <select class="input" id="cfg-deepseek_reasoning_effort">
-              <option value="high">high · 推荐</option>
-              <option value="max">max · 更充分</option>
+              <option value="high">深度思考 · 推荐</option>
+              <option value="max">极致思考 · 更充分</option>
             </select>
           </div>
         </div>
@@ -273,7 +294,7 @@
             <input type="number" class="input" id="cfg-deepseek_timeout_sec">
           </div>
           <div class="field">
-            <label class="field-label">Max Tokens</label>
+            <label class="field-label">单次生成上限（Tokens）</label>
             <input type="number" class="input" id="cfg-deepseek_max_tokens">
           </div>
         </div>
@@ -347,13 +368,14 @@
       </div>
       <div class="actions">
         <button class="btn btn-accent" onclick="saveConfig()">保存配置</button>
-        <button class="btn btn-ghost" onclick="loadConfig()">加载配置</button>
+        <button class="btn btn-ghost" onclick="loadConfig({ force: true })">加载配置</button>
+        <span class="dirty-hint" data-dirty-hint hidden>● 有未保存修改</span>
       </div>
     </section>
 
     <!-- 弹幕监控 -->
     <section class="page" id="page-monitor">
-      <div class="page-hero row">
+      <div class="page-hero row compact">
         <div>
           <h1>弹幕监控</h1>
           <p>实时直播间弹幕与机器人回复</p>
@@ -368,19 +390,56 @@
           <span class="hero-portrait-fallback"></span>
         </div>
         <div class="hero-ribbon" aria-hidden="true">
-<!--          <span>waifu.im SFW</span>-->
           <strong>Danmaku Live</strong>
         </div>
       </div>
-      <div class="card monitor-shell">
-        <div class="monitor-topbar">
-          <span>实时日志</span>
-          <span class="monitor-counter" id="log-count">0 条消息</span>
+      <div class="monitor-workspace" id="monitor-workspace">
+        <div class="card monitor-shell">
+          <div class="monitor-topbar monitor-toolbar">
+            <div class="monitor-toolbar-left">
+              <span class="monitor-title">实时日志</span>
+              <div class="filter-pills" id="monitor-filter-group" role="group" aria-label="日志过滤">
+                <button type="button" class="filter-pill active" data-filter="all" onclick="setMonitorFilter('all')">全部</button>
+                <button type="button" class="filter-pill" data-filter="highlight" onclick="setMonitorFilter('highlight')">点名与回复</button>
+                <button type="button" class="filter-pill" data-filter="voice" onclick="setMonitorFilter('voice')">语音对话</button>
+                <button type="button" class="filter-pill" data-filter="system" onclick="setMonitorFilter('system')">系统</button>
+              </div>
+            </div>
+            <div class="monitor-toolbar-right">
+              <button type="button" class="toolbar-chip" id="btn-hide-ignored" aria-pressed="false" onclick="toggleHideIgnored()">隐藏忽略弹幕</button>
+              <button type="button" class="toolbar-chip" id="btn-monitor-split-asr" aria-pressed="false" onclick="toggleMonitorSplitAsr()">双栏字幕</button>
+              <button type="button" class="toolbar-chip toolbar-chip-danger" id="btn-monitor-clear" onclick="clearMonitorLogs()">清空日志</button>
+              <span class="monitor-counter" id="log-count">0 条消息</span>
+            </div>
+          </div>
+          <div class="monitor-stage">
+            <div class="monitor-body" id="log-container" data-filter="all" data-hide-ignored="false">
+              <div class="monitor-empty" id="log-empty">
+                <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                <p>启动机器人后，弹幕将实时显示在这里</p>
+              </div>
+            </div>
+            <button type="button" class="scroll-bottom-btn" id="btn-log-scroll-bottom" onclick="scrollMonitorToBottom()">↓ 有新消息，回到底部</button>
+          </div>
         </div>
-        <div class="monitor-body" id="log-container">
-          <div class="monitor-empty" id="log-empty">
-            <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-            <p>启动机器人后，弹幕将实时显示在这里</p>
+        <div class="card monitor-shell monitor-asr-pane" id="monitor-asr-pane" hidden>
+          <div class="monitor-topbar monitor-toolbar">
+            <div class="monitor-toolbar-left">
+              <span class="monitor-title">实时语音字幕</span>
+              <span class="monitor-mini-badge" id="monitor-asr-badge">未启动</span>
+            </div>
+            <div class="monitor-toolbar-right">
+              <button type="button" class="toolbar-chip" onclick="switchPage('asr')">前往字幕页</button>
+            </div>
+          </div>
+          <div class="monitor-stage">
+            <div class="monitor-body" id="monitor-subtitle-container">
+              <div class="monitor-empty" id="monitor-subtitle-empty">
+                <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><path d="M8 7v10"/><path d="M4 10v4"/><path d="M16 7v10"/><path d="M20 10v4"/></svg>
+                <p>开启语音字幕监听后，识别内容会同步显示在这里</p>
+              </div>
+            </div>
+            <button type="button" class="scroll-bottom-btn" id="btn-monitor-subtitle-scroll-bottom" onclick="scrollMonitorSubtitleToBottom()">↓ 有新字幕，回到底部</button>
           </div>
         </div>
       </div>
@@ -388,7 +447,7 @@
 
     <!-- 语音字幕 -->
     <section class="page" id="page-asr">
-      <div class="page-hero row">
+      <div class="page-hero row compact">
         <div>
           <h1>语音字幕</h1>
           <p>独立监听直播间音频，实时显示识别文本</p>
@@ -408,7 +467,10 @@
       </div>
       <div class="card asr-settings">
         <div class="field">
-          <label class="field-label" for="asr-room">直播间 ID</label>
+          <div class="field-label-row">
+            <label class="field-label" for="asr-room">直播间 ID</label>
+            <button type="button" class="inline-action-btn" id="btn-asr-sync-room" onclick="syncAsrRoomFromBasic()">同步机器人房间</button>
+          </div>
           <input type="text" class="input" id="asr-room" inputmode="numeric" placeholder="直播间号或完整直播链接">
         </div>
         <div class="field">
@@ -425,42 +487,125 @@
           <textarea class="input" id="asr-initial-prompt" maxlength="500" placeholder="例如：直播主题、专有名词或主播昵称"></textarea>
         </div>
       </div>
+      <details class="card asr-tuning-card" id="asr-tuning-panel">
+        <summary class="asr-tuning-summary">
+          <span class="asr-tuning-title">识别效果设置</span>
+          <span class="asr-tuning-summary-meta" id="asr-tuning-summary-meta">极速模式 · 标准显存 · 自动断句</span>
+          <span class="asr-diag-pill" id="asr-diag-pill" hidden></span>
+        </summary>
+        <div class="asr-tuning-body">
+          <div class="asr-presets-row" role="group" aria-label="一键推荐方案">
+            <span class="asr-presets-label">一键推荐：</span>
+            <button type="button" class="asr-preset-btn" data-asr-preset="accurate" onclick="applyAsrPreset('accurate')">高准确推荐（抗背景音乐）</button>
+            <button type="button" class="asr-preset-btn" data-asr-preset="fast" onclick="applyAsrPreset('fast')">极速流畅（出字最快）</button>
+            <button type="button" class="asr-preset-btn" data-asr-preset="lite" onclick="applyAsrPreset('lite')">轻量省显存（低占用）</button>
+          </div>
+          <div class="asr-tuning-grid">
+            <div class="field">
+              <label class="field-label" for="asr-model">识别档位</label>
+              <select class="input" id="asr-model">
+                <option value="turbo" selected>极速模式 · 出字最快</option>
+                <option value="large-v3">超高准确 · 推荐（更抗杂音）</option>
+                <option value="medium">均衡模式 · 速度准确兼顾</option>
+                <option value="small">轻量模式 · 占用最少</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="asr-compute-type">显存占用模式</label>
+              <select class="input" id="asr-compute-type">
+                <option value="float16" selected>标准模式 · 效果完整</option>
+                <option value="int8_float16">省显存模式 · 推荐（8G显卡）</option>
+                <option value="int8">超省显存 · 最低占用</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="asr-segmentation-mode">断句方式</label>
+              <select class="input" id="asr-segmentation-mode">
+                <option value="vad" selected>自动按停顿断句（推荐）</option>
+                <option value="fixed">每 6 秒固定切分</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="asr-vad-silence-ms">停顿多久算说完（毫秒）</label>
+              <input type="number" class="input" id="asr-vad-silence-ms" value="600" min="250" max="2000" step="50" placeholder="600 约等于 0.6 秒">
+            </div>
+          </div>
+          <div class="field asr-hotwords-field">
+            <label class="field-label" for="asr-hotwords">容易听错的词 · 逗号或空格分隔</label>
+            <input type="text" class="input" id="asr-hotwords" placeholder="例：皮皮酱, 主播昵称, 游戏名（填在这里更容易听准）">
+          </div>
+          <div class="asr-tuning-switches">
+            <label class="checkbox-field" for="asr-audio-enhance">
+              <input type="checkbox" id="asr-audio-enhance" checked>
+              <span>降噪并突出人声</span>
+            </label>
+            <label class="checkbox-field" for="asr-context-carry">
+              <input type="checkbox" id="asr-context-carry" checked>
+              <span>结合上一句话辅助理解</span>
+            </label>
+            <div class="asr-tuning-actions">
+              <button type="button" class="btn btn-accent btn-sm" id="btn-asr-save-settings" onclick="saveAsrSettings()">保存识别设置</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-asr-diag-refresh" onclick="fetchAsrDiagnostics({ manual: true })">重新检测设备</button>
+            </div>
+          </div>
+          <div class="asr-diag-bar" id="asr-diag-bar" hidden>
+            <div class="asr-diag-badges" id="asr-diag-badges"></div>
+            <div class="asr-diag-errors" id="asr-diag-errors" hidden></div>
+          </div>
+        </div>
+      </details>
       <div class="card monitor-shell">
         <div class="monitor-topbar subtitle-toolbar">
-          <span>实时字幕</span>
-          <span class="monitor-counter" id="subtitle-count">0 条字幕</span>
-          <button class="btn btn-ghost" id="btn-subtitle-clear" type="button" onclick="clearSubtitles()">清空页面字幕</button>
-        </div>
-        <div class="monitor-body" id="subtitle-container" aria-live="polite" aria-relevant="additions text">
-          <div class="monitor-empty" id="subtitle-empty">
-            <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><path d="M8 7v10"/><path d="M4 10v4"/><path d="M16 7v10"/><path d="M20 10v4"/></svg>
-            <p>启动监听后，识别字幕将实时显示在这里</p>
+          <span class="monitor-title">实时字幕</span>
+          <div class="subtitle-search-wrap">
+            <input type="search" class="subtitle-search-input" id="subtitle-search" placeholder="搜索字幕关键词..." aria-label="搜索字幕关键词" oninput="filterSubtitles()">
           </div>
+          <span class="monitor-counter" id="subtitle-count">0 条字幕</span>
+          <div class="subtitle-actions">
+            <button class="toolbar-chip" id="btn-subtitle-export-txt" type="button" onclick="exportSubtitles('txt')">导出 TXT</button>
+            <button class="toolbar-chip" id="btn-subtitle-export-srt" type="button" onclick="exportSubtitles('srt')">导出 SRT</button>
+            <button class="btn btn-ghost" id="btn-subtitle-clear" type="button" onclick="clearSubtitles()">清空页面字幕</button>
+          </div>
+        </div>
+        <div class="monitor-stage">
+          <div class="monitor-body" id="subtitle-container" aria-live="polite" aria-relevant="additions text">
+            <div class="monitor-empty" id="subtitle-empty">
+              <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><path d="M8 7v10"/><path d="M4 10v4"/><path d="M16 7v10"/><path d="M20 10v4"/></svg>
+              <p>启动监听后，识别字幕将实时显示在这里</p>
+            </div>
+          </div>
+          <button type="button" class="scroll-bottom-btn" id="btn-subtitle-scroll-bottom" onclick="scrollSubtitleToBottom()">↓ 有新字幕，回到底部</button>
         </div>
       </div>
     </section>
 
     <footer class="site-footer" aria-label="使用与合规说明">
       <div class="site-footer-inner">
-        <div class="site-footer-heading">
-          <strong>使用与合规说明</strong>
-          <span>请在启用直播机器人与 AI 功能前阅读</span>
+        <div class="site-footer-compact">
+          <div class="site-footer-summary">
+            <strong>使用与合规说明</strong>
+            <span class="site-footer-tags">使用免责声明 · AI 使用提醒 · 专利与知识产权</span>
+            <span class="site-footer-note">非官方工具，与 Bilibili 不存在隶属或授权关系</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm site-footer-toggle" id="btn-footer-toggle" aria-expanded="false" aria-controls="site-footer-details" onclick="toggleSiteFooter()">展开详情</button>
         </div>
-        <div class="site-footer-grid">
-          <section class="site-footer-notice">
-            <h2>使用免责声明</h2>
-            <p>本工具仅用于合法的直播辅助、学习与研究。使用者应遵守所在地法律法规及平台规则，妥善保管 Cookie、API Key 等敏感信息，并自行承担因不当使用、账号风险或数据损失产生的责任。</p>
-          </section>
-          <section class="site-footer-notice">
-            <h2>AI 使用提醒</h2>
-            <p>AI 生成或整理的内容可能存在错误、偏差或遗漏，请在发布或执行前人工复核。请勿将其作为医疗、法律、财务等专业意见，或高风险决策的唯一依据。</p>
-          </section>
-          <section class="site-footer-notice">
-            <h2>专利与知识产权</h2>
-            <p>本页面不构成任何专利许可或权利保证。项目代码、界面与文档的权利以仓库许可及实际权属为准；Bilibili 等第三方名称、商标、接口与素材的权利归各自权利人所有。</p>
-          </section>
+        <div class="site-footer-details" id="site-footer-details" hidden>
+          <div class="site-footer-grid">
+            <section class="site-footer-notice">
+              <h2>使用免责声明</h2>
+              <p>本工具仅用于合法的直播辅助、学习与研究。使用者应遵守所在地法律法规及平台规则，妥善保管 Cookie、API Key 等敏感信息，并自行承担因不当使用、账号风险或数据损失产生的责任。</p>
+            </section>
+            <section class="site-footer-notice">
+              <h2>AI 使用提醒</h2>
+              <p>AI 生成或整理的内容可能存在错误、偏差或遗漏，请在发布或执行前人工复核。请勿将其作为医疗、法律、财务等专业意见，或高风险决策的唯一依据。</p>
+            </section>
+            <section class="site-footer-notice">
+              <h2>专利与知识产权</h2>
+              <p>本页面不构成任何专利许可或权利保证。项目代码、界面与文档的权利以仓库许可及实际权属为准；Bilibili 等第三方名称、商标、接口与素材的权利归各自权利人所有。</p>
+            </section>
+          </div>
+          <p class="site-footer-meta">本项目为非官方工具，与 Bilibili 及相关第三方平台不存在隶属、授权或背书关系。</p>
         </div>
-        <p class="site-footer-meta">本项目为非官方工具，与 Bilibili 及相关第三方平台不存在隶属、授权或背书关系。</p>
       </div>
     </footer>
   </main>
@@ -469,7 +614,7 @@
 <div class="toast-container" id="toast-container"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
-<script src="/static/js/app.js?v=20260831-monitor-reconnect"></script>
+<script src="/static/js/app.js?v=20261222-plain-options"></script>
 
 </body>
 </html>

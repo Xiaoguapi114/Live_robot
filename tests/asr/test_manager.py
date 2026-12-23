@@ -172,6 +172,13 @@ async def test_start_transports_language_and_prompt_without_exposing_prompt(monk
         "cookie": "SESSDATA=fixture",
         "language": "ja",
         "initial_prompt": "主播名：测试",
+        "model": "turbo",
+        "compute_type": "float16",
+        "segmentation_mode": "vad",
+        "audio_enhance": True,
+        "hotwords": "",
+        "vad_silence_ms": 600,
+        "context_carry": True,
     }
     assert started == {
         "ok": True,
@@ -768,3 +775,88 @@ def test_snapshot_has_fixed_non_secret_shape():
     }
     assert "argv" not in repr(snapshot).lower()
     assert "secret-argv" not in repr(snapshot)
+
+
+@pytest.mark.asyncio
+async def test_start_forwards_all_asr_upgrade_options_and_updates_snapshot_model(monkeypatch):
+    FakeController.instances.clear()
+    monkeypatch.setattr(manager_module, "ProcessTreeController", FakeController)
+    manager = AsrManager(lambda event: asyncio.sleep(0), worker_argv=["fake-worker"])
+
+    started = await manager.start(
+        123456,
+        "SESSDATA=fixture",
+        language="zh",
+        initial_prompt="主播名：皮皮酱",
+        model="large-v3",
+        compute_type="int8_float16",
+        segmentation_mode="fixed",
+        audio_enhance=False,
+        hotwords="  皮皮酱 原神  ",
+        vad_silence_ms=900,
+        context_carry=False,
+    )
+    controller = FakeController.instances[0]
+    child_start = decode_message(controller.process.stdin.writes[0])
+
+    assert started == {
+        "ok": True,
+        "state": "starting",
+        "room_id": 123456,
+        "language": "zh",
+    }
+    assert child_start["data"] == {
+        "room_id": 123456,
+        "cookie": "SESSDATA=fixture",
+        "language": "zh",
+        "initial_prompt": "主播名：皮皮酱",
+        "model": "large-v3",
+        "compute_type": "int8_float16",
+        "segmentation_mode": "fixed",
+        "audio_enhance": False,
+        "hotwords": "皮皮酱 原神",
+        "vad_silence_ms": 900,
+        "context_carry": False,
+    }
+    snapshot = manager.snapshot()
+    assert snapshot["model"] == "large-v3"
+    assert set(snapshot) == {
+        "ok",
+        "running",
+        "state",
+        "room_id",
+        "real_room_id",
+        "model",
+        "language",
+        "last_error",
+        "session_generation",
+    }
+    assert "皮皮酱 原神" not in repr(snapshot)
+    await manager.stop()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error_code"),
+    [
+        ({"model": "base"}, "invalid_model"),
+        ({"compute_type": "float32"}, "invalid_compute_type"),
+        ({"segmentation_mode": "chunk"}, "invalid_segmentation_mode"),
+        ({"audio_enhance": "true"}, "invalid_audio_enhance"),
+        ({"hotwords": "热" * 501}, "invalid_hotwords"),
+        ({"vad_silence_ms": 200}, "invalid_vad_silence_ms"),
+        ({"context_carry": 1}, "invalid_context_carry"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_start_rejects_invalid_new_options_before_constructing_controller(
+    monkeypatch, kwargs, error_code
+):
+    FakeController.instances.clear()
+    monkeypatch.setattr(manager_module, "ProcessTreeController", FakeController)
+    manager = AsrManager(lambda event: asyncio.sleep(0), worker_argv=["fake-worker"])
+
+    with pytest.raises(AsrOptionError) as raised:
+        await manager.start(123456, **kwargs)
+
+    assert raised.value.code == error_code
+    assert FakeController.instances == []

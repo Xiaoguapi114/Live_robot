@@ -12,7 +12,18 @@ from typing import Awaitable, Callable, Sequence
 from uuid import uuid4
 
 from .process_control import ProcessTreeController
-from .options import normalize_asr_language, normalize_initial_prompt
+from .options import (
+    DEFAULT_VAD_SILENCE_MS,
+    normalize_asr_audio_enhance,
+    normalize_asr_compute_type,
+    normalize_asr_context_carry,
+    normalize_asr_hotwords,
+    normalize_asr_language,
+    normalize_asr_model,
+    normalize_asr_segmentation_mode,
+    normalize_asr_vad_silence_ms,
+    normalize_initial_prompt,
+)
 from .protocol import (
     MAX_LINE_BYTES,
     ProtocolError,
@@ -117,11 +128,25 @@ class AsrManager:
         cookie: str = "",
         language: str = "zh",
         initial_prompt: str = "",
+        model: str = "turbo",
+        compute_type: str = "float16",
+        segmentation_mode: str = "vad",
+        audio_enhance: bool = True,
+        hotwords: str = "",
+        vad_silence_ms: int = DEFAULT_VAD_SILENCE_MS,
+        context_carry: bool = True,
     ) -> dict:
         if isinstance(room_id, bool) or not isinstance(room_id, int) or room_id <= 0:
             raise ValueError("room_id must be a positive integer")
         language = normalize_asr_language(language)
         initial_prompt = normalize_initial_prompt(initial_prompt)
+        model = normalize_asr_model(model)
+        compute_type = normalize_asr_compute_type(compute_type)
+        segmentation_mode = normalize_asr_segmentation_mode(segmentation_mode)
+        audio_enhance = normalize_asr_audio_enhance(audio_enhance)
+        hotwords = normalize_asr_hotwords(hotwords)
+        vad_silence_ms = normalize_asr_vad_silence_ms(vad_silence_ms)
+        context_carry = normalize_asr_context_carry(context_carry)
 
         async with self._lifecycle_lock:
             if self._startup_controller is not None:
@@ -177,6 +202,7 @@ class AsrManager:
             self._state = "starting"
             self._room_id = room_id
             self._real_room_id = None
+            self._model = model
             self._language = language
             self._last_error = None
             self._session_generation = session.public_generation
@@ -205,6 +231,13 @@ class AsrManager:
                                 "cookie": cookie,
                                 "language": language,
                                 "initial_prompt": initial_prompt,
+                                "model": model,
+                                "compute_type": compute_type,
+                                "segmentation_mode": segmentation_mode,
+                                "audio_enhance": audio_enhance,
+                                "hotwords": hotwords,
+                                "vad_silence_ms": vad_silence_ms,
+                                "context_carry": context_carry,
                             },
                         )
                     )

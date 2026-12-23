@@ -1,4 +1,4 @@
-// ======================== Navigation ========================
+// ======================== Navigation & Visuals ========================
 
 let currentPage = 'login';
 
@@ -41,6 +41,7 @@ const PAGE_MOOD = {
   },
 };
 
+const LITE_MOTION_STORAGE_KEY = 'live_bot_lite_motion';
 const animeImageCache = {};
 const LOCAL_ANIME_IMAGES = {
   background: [
@@ -58,6 +59,61 @@ const LOCAL_ANIME_IMAGES = {
     '/static/logo/pipi.jpg',
   ],
 };
+
+function isLiteMotionEnabled() {
+  return document.body.classList.contains('lite-motion');
+}
+
+function applyLiteMotion(enabled, persist = true) {
+  const active = Boolean(enabled);
+  document.body.classList.toggle('lite-motion', active);
+  const btn = document.getElementById('btn-lite-motion');
+  if (btn) {
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    const textEl = btn.querySelector('.lite-motion-text');
+    if (textEl) textEl.textContent = active ? '精简动效 · 开' : '精简动效';
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(LITE_MOTION_STORAGE_KEY, active ? '1' : '0');
+    } catch (e) {
+      // Ignore storage failures in restricted contexts.
+    }
+  }
+}
+
+function initLiteMotion() {
+  let saved = null;
+  try {
+    saved = localStorage.getItem(LITE_MOTION_STORAGE_KEY);
+  } catch (e) {
+    saved = null;
+  }
+  if (saved === '1' || saved === '0') {
+    applyLiteMotion(saved === '1', false);
+    return;
+  }
+  const prefersReduced = typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  applyLiteMotion(prefersReduced, false);
+}
+
+function toggleLiteMotion() {
+  const next = !isLiteMotionEnabled();
+  applyLiteMotion(next, true);
+  toast(next ? '已开启精简动效（降低挂机 GPU 占用）' : '已恢复完整二次元动效', 'info');
+}
+
+function toggleSiteFooter() {
+  const details = document.getElementById('site-footer-details');
+  const toggleBtn = document.getElementById('btn-footer-toggle');
+  if (!details || !toggleBtn) return;
+  const expanded = details.hasAttribute('hidden');
+  if (expanded) details.removeAttribute('hidden');
+  else details.setAttribute('hidden', '');
+  toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+  toggleBtn.textContent = expanded ? '收起详情' : '展开详情';
+}
 
 function pickLocalAnime(role) {
   const pool = LOCAL_ANIME_IMAGES[role] || LOCAL_ANIME_IMAGES.hero;
@@ -140,10 +196,10 @@ async function fetchAnimeImage(tag, options = {}) {
       }
     }
   } catch (e) {
-    // Static previews do not have the FastAPI endpoint; fall through to domestic APIs.
+    // Static previews do not have the FastAPI endpoint; fall through to local assets.
   }
 
-  return fetchDomesticAnimeImage(role);
+  return pickLocalAnime(role);
 }
 
 function setAnimeVisual(imageUrl) {
@@ -164,6 +220,7 @@ async function hydrateBackgroundAnime() {
   const fallbackImage = pickLocalAnime('background');
   document.documentElement.style.setProperty('--app-bg-image', cssUrl(fallbackImage));
   document.body.classList.add('has-anime-bg');
+  if (isLiteMotionEnabled()) return;
 
   try {
     const imageUrl = await fetchAnimeImage('waifu', { fresh: true, role: 'background' });
@@ -175,56 +232,33 @@ async function hydrateBackgroundAnime() {
   }
 }
 
-async function preloadAnimeImage(page) {
-  if (Object.prototype.hasOwnProperty.call(animeImageCache, page)) {
-    return animeImageCache[page];
-  }
-  const mood = PAGE_MOOD[page] || PAGE_MOOD.login;
-  try {
-    animeImageCache[page] = await fetchAnimeImage(mood.tag, { role: 'hero' }) || pickLocalAnime('hero');
-  } catch (e) {
-    animeImageCache[page] = pickLocalAnime('hero');
-  }
-  return animeImageCache[page];
-}
-
 async function applyAnimeMood(page) {
   const mood = PAGE_MOOD[page] || PAGE_MOOD.login;
   document.documentElement.style.setProperty('--mood-accent', mood.accent);
   document.documentElement.style.setProperty('--mood-soft', mood.soft);
   document.documentElement.style.setProperty('--hero-image', mood.fallback);
-  setAnimeVisual(pickLocalAnime('hero'));
 
-  const imageUrl = await preloadAnimeImage(page);
-  if (currentPage === page && imageUrl) {
-    setAnimeVisual(imageUrl);
+  if (!animeImageCache[page]) {
+    animeImageCache[page] = pickLocalAnime('hero');
   }
+  setAnimeVisual(animeImageCache[page]);
 }
 
 async function hydrateSidebarAnime() {
   const img = document.getElementById('sidebar-anime-img');
   if (!img) return;
-  img.src = pickLocalAnime('portrait');
   img.onload = () => img.closest('.sidebar-art')?.classList.add('loaded');
   img.onerror = () => img.closest('.sidebar-art')?.classList.remove('loaded');
+  img.src = pickLocalAnime('portrait');
+  if (isLiteMotionEnabled()) return;
 
   try {
-    const imageUrl = await fetchAnimeImage('waifu', { role: 'portrait' }) || pickLocalAnime('portrait');
+    const imageUrl = await fetchAnimeImage('waifu', { role: 'portrait' });
     if (!imageUrl) return;
-    img.onload = () => img.closest('.sidebar-art')?.classList.add('loaded');
-    img.onerror = () => img.closest('.sidebar-art')?.classList.remove('loaded');
     img.src = imageUrl;
   } catch (e) {
-    img.onload = () => img.closest('.sidebar-art')?.classList.add('loaded');
-    img.onerror = () => img.closest('.sidebar-art')?.classList.remove('loaded');
-    img.src = pickLocalAnime('portrait');
+    // Keep local portrait already rendered.
   }
-}
-
-function warmAnimeImages() {
-  Object.keys(PAGE_MOOD).forEach(page => {
-    if (page !== currentPage) preloadAnimeImage(page);
-  });
 }
 
 document.querySelectorAll('.nav-item').forEach(btn => {
@@ -236,19 +270,26 @@ function switchPage(page) {
   currentPage = page;
   if (previousPage === 'monitor' && page !== 'monitor') cancelMonitorReconnect();
   document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
-  document.querySelector(`.nav-item[data-page="${page}"]`).classList.add('active');
+  document.querySelector(`.nav-item[data-page="${page}"]`)?.classList.add('active');
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-  document.getElementById(`page-${page}`).classList.add('active');
+  document.getElementById(`page-${page}`)?.classList.add('active');
   applyAnimeMood(page);
 
-  if (page === 'basic' || page === 'persona' || page === 'advanced') loadConfig();
+  if (page === 'basic' || page === 'persona' || page === 'advanced') {
+    if (!configLoaded || !configDirty) loadConfig();
+  }
   if (page === 'monitor') {
     updateMonitorButtons();
     connectMonitorWS();
+    if (monitorSplitAsr) {
+      connectAsrWS();
+      syncMonitorSubtitlePane();
+    }
   }
   if (page === 'asr') {
     updateAsrControls();
     connectAsrWS();
+    if (!asrDiagChecked) fetchAsrDiagnostics();
   }
 }
 
@@ -344,6 +385,7 @@ async function pollQRStatus(qrcodeKey) {
       const biliJct = match ? match[1] : '';
       document.getElementById('cfg-cookie_raw').value = cookieRaw;
       document.getElementById('cfg-bili_jct').value = biliJct;
+      setConfigDirty(true);
 
       toast('登录成功！Cookie 已自动填充', 'success');
       setTimeout(() => switchPage('basic'), 800);
@@ -370,7 +412,7 @@ function stopQRPoll() {
 }
 
 
-// ======================== Config ========================
+// ======================== Config & Custom Select ========================
 
 const CONFIG_KEYS = [
   'deepseek_base_url', 'deepseek_model',
@@ -385,11 +427,176 @@ const CONFIG_KEYS = [
   'max_chat_memory_chars_for_prompt',
   'min_reply_chars', 'max_reply_chars',
   'bot_name', 'bot_mention_names', 'ignored_keywords',
-  'enable_voice_mention_reply', 'voice_reply_min_gap_sec'
+  'enable_voice_mention_reply', 'voice_reply_min_gap_sec',
+  'voice_trigger_aliases', 'voice_fuzzy_match',
+  'asr_room_id', 'asr_language', 'asr_model', 'asr_compute_type',
+  'asr_segmentation_mode', 'asr_audio_enhance', 'asr_initial_prompt',
+  'asr_hotwords', 'asr_vad_silence_ms', 'asr_context_carry',
 ];
 
+const ASR_FIELD_MAP = {
+  asr_room_id: 'asr-room',
+  asr_language: 'asr-language',
+  asr_model: 'asr-model',
+  asr_compute_type: 'asr-compute-type',
+  asr_segmentation_mode: 'asr-segmentation-mode',
+  asr_audio_enhance: 'asr-audio-enhance',
+  asr_initial_prompt: 'asr-initial-prompt',
+  asr_hotwords: 'asr-hotwords',
+  asr_vad_silence_ms: 'asr-vad-silence-ms',
+  asr_context_carry: 'asr-context-carry',
+};
+
+const INT_CONFIG_KEYS = new Set([
+  'deepseek_timeout_sec',
+  'deepseek_max_tokens',
+  'trigger_new_danmaku_count',
+  'use_latest_n_danmaku',
+  'send_min_gap_sec',
+  'send_jitter_sec',
+  'max_backoff_sec',
+  'memory_limit',
+  'max_chat_memory_lines_for_prompt',
+  'max_chat_memory_chars_for_prompt',
+  'min_reply_chars',
+  'max_reply_chars',
+  'voice_reply_min_gap_sec',
+  'asr_vad_silence_ms',
+]);
+
 let configLoaded = false;
+let configDirty = false;
+let isFillingForm = false;
+let asrFormTouched = false;
 let apiKeyProfiles = [];
+
+function getConfigElement(key) {
+  if (Object.prototype.hasOwnProperty.call(ASR_FIELD_MAP, key)) {
+    return document.getElementById(ASR_FIELD_MAP[key]);
+  }
+  return document.getElementById('cfg-' + key);
+}
+
+function setConfigDirty(dirty) {
+  configDirty = Boolean(dirty);
+  document.querySelectorAll('[data-dirty-hint]').forEach(el => {
+    if (configDirty) el.removeAttribute('hidden');
+    else el.setAttribute('hidden', '');
+  });
+}
+
+function clampVadSilenceMs(value) {
+  const parsed = parseInt(String(value ?? ''), 10);
+  if (!Number.isFinite(parsed)) return 600;
+  return Math.min(2000, Math.max(250, parsed));
+}
+
+const ASR_MODEL_LABELS = {
+  turbo: '极速模式',
+  'large-v3': '超高准确',
+  medium: '均衡模式',
+  small: '轻量模式',
+};
+
+const ASR_COMPUTE_LABELS = {
+  float16: '标准显存',
+  int8_float16: '省显存',
+  int8: '超省显存',
+};
+
+const ASR_PRESETS = {
+  accurate: {
+    label: '高准确推荐',
+    model: 'large-v3',
+    compute_type: 'int8_float16',
+    segmentation_mode: 'vad',
+    vad_silence_ms: 600,
+    audio_enhance: true,
+    context_carry: true,
+  },
+  fast: {
+    label: '极速流畅',
+    model: 'turbo',
+    compute_type: 'float16',
+    segmentation_mode: 'vad',
+    vad_silence_ms: 600,
+    audio_enhance: true,
+    context_carry: true,
+  },
+  lite: {
+    label: '轻量省显存',
+    model: 'medium',
+    compute_type: 'int8_float16',
+    segmentation_mode: 'vad',
+    vad_silence_ms: 600,
+    audio_enhance: true,
+    context_carry: true,
+  },
+};
+
+function asrModelLabel(value) {
+  const key = String(value || '').trim();
+  return ASR_MODEL_LABELS[key] || key;
+}
+
+function asrComputeLabel(value) {
+  const key = String(value || '').trim();
+  return ASR_COMPUTE_LABELS[key] || key;
+}
+
+function syncAsrPresetHighlight() {
+  const model = document.getElementById('asr-model')?.value || 'turbo';
+  const compute = document.getElementById('asr-compute-type')?.value || 'float16';
+  const seg = document.getElementById('asr-segmentation-mode')?.value || 'vad';
+  const enhance = document.getElementById('asr-audio-enhance')?.checked !== false;
+  const carry = document.getElementById('asr-context-carry')?.checked !== false;
+  document.querySelectorAll('[data-asr-preset]').forEach(btn => {
+    const preset = ASR_PRESETS[btn.dataset.asrPreset];
+    const matched = Boolean(
+      preset
+      && preset.model === model
+      && preset.compute_type === compute
+      && preset.segmentation_mode === seg
+      && preset.audio_enhance === enhance
+      && preset.context_carry === carry
+    );
+    btn.classList.toggle('active', matched);
+    btn.setAttribute('aria-pressed', matched ? 'true' : 'false');
+  });
+}
+
+function applyAsrPreset(presetKey) {
+  const preset = ASR_PRESETS[presetKey];
+  if (!preset || asrRunning) return;
+  const modelEl = document.getElementById('asr-model');
+  const computeEl = document.getElementById('asr-compute-type');
+  const segEl = document.getElementById('asr-segmentation-mode');
+  const vadEl = document.getElementById('asr-vad-silence-ms');
+  const enhanceEl = document.getElementById('asr-audio-enhance');
+  const carryEl = document.getElementById('asr-context-carry');
+
+  if (modelEl) modelEl.value = preset.model;
+  if (computeEl) computeEl.value = preset.compute_type;
+  if (segEl) segEl.value = preset.segmentation_mode;
+  if (vadEl) vadEl.value = String(preset.vad_silence_ms);
+  if (enhanceEl) enhanceEl.checked = preset.audio_enhance;
+  if (carryEl) carryEl.checked = preset.context_carry;
+
+  asrFormTouched = true;
+  refreshAllCustomSelects();
+  updateAsrTuningSummary();
+  toast(`已切换为「${preset.label}」方案，点击“保存识别设置”可长期生效`, 'info');
+}
+
+function updateAsrTuningSummary() {
+  const summaryEl = document.getElementById('asr-tuning-summary-meta');
+  if (!summaryEl) return;
+  const model = document.getElementById('asr-model')?.value || 'turbo';
+  const compute = document.getElementById('asr-compute-type')?.value || 'float16';
+  const seg = document.getElementById('asr-segmentation-mode')?.value === 'fixed' ? '固定6秒' : '自动断句';
+  summaryEl.textContent = `${asrModelLabel(model)} · ${asrComputeLabel(compute)} · ${seg}`;
+  syncAsrPresetHighlight();
+}
 
 function parseRoomIdValue(value) {
   const text = String(value || '').trim();
@@ -418,6 +625,23 @@ function closeCustomSelects(except) {
   });
 }
 
+function syncCustomSelectDisabled(select) {
+  if (!select) return;
+  const wrapper = select.nextElementSibling;
+  if (!wrapper || !wrapper.classList.contains('custom-select')) return;
+  const trigger = wrapper.querySelector('.custom-select-trigger');
+  const isDisabled = Boolean(select.disabled);
+  wrapper.classList.toggle('disabled', isDisabled);
+  if (trigger) {
+    trigger.disabled = isDisabled;
+    trigger.setAttribute('aria-disabled', isDisabled ? 'true' : 'false');
+  }
+  if (isDisabled) {
+    wrapper.classList.remove('open');
+    trigger?.setAttribute('aria-expanded', 'false');
+  }
+}
+
 function enhanceCustomSelect(select) {
   if (!select || select.dataset.customSelect === 'ready') return;
   select.dataset.customSelect = 'ready';
@@ -443,6 +667,7 @@ function enhanceCustomSelect(select) {
 
   trigger.addEventListener('click', event => {
     event.stopPropagation();
+    if (select.disabled || trigger.disabled) return;
     const willOpen = !wrapper.classList.contains('open');
     closeCustomSelects(wrapper);
     wrapper.classList.toggle('open', willOpen);
@@ -465,26 +690,29 @@ function refreshCustomSelect(select) {
   const selectedOption = select.options[select.selectedIndex] || select.options[0];
 
   if (triggerText) triggerText.textContent = selectedOption ? selectedOption.textContent : '请选择';
-  if (!menu) return;
-
-  menu.innerHTML = '';
-  Array.from(select.options).forEach(option => {
-    const item = document.createElement('button');
-    item.type = 'button';
-    item.className = 'custom-select-option' + (option.value === select.value ? ' selected' : '');
-    item.textContent = option.textContent;
-    item.setAttribute('role', 'option');
-    item.setAttribute('aria-selected', option.value === select.value ? 'true' : 'false');
-    item.addEventListener('click', event => {
-      event.stopPropagation();
-      select.value = option.value;
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-      wrapper.classList.remove('open');
-      trigger?.setAttribute('aria-expanded', 'false');
-      refreshCustomSelect(select);
+  if (menu) {
+    menu.innerHTML = '';
+    Array.from(select.options).forEach(option => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'custom-select-option' + (option.value === select.value ? ' selected' : '');
+      item.textContent = option.textContent;
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', option.value === select.value ? 'true' : 'false');
+      item.addEventListener('click', event => {
+        event.stopPropagation();
+        if (select.disabled) return;
+        select.value = option.value;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        wrapper.classList.remove('open');
+        trigger?.setAttribute('aria-expanded', 'false');
+        refreshCustomSelect(select);
+      });
+      menu.appendChild(item);
     });
-    menu.appendChild(item);
-  });
+  }
+
+  syncCustomSelectDisabled(select);
 }
 
 function refreshAllCustomSelects() {
@@ -554,6 +782,7 @@ function renderApiKeyProfiles(activeName) {
       select.value = item.name;
       syncApiKeyProfileForm();
       renderApiKeyProfiles(item.name);
+      if (!isFillingForm) setConfigDirty(true);
     };
     list.appendChild(row);
   });
@@ -625,7 +854,7 @@ async function deleteApiKeyProfile() {
 function getFormConfig() {
   const cfg = {};
   for (const key of CONFIG_KEYS) {
-    const el = document.getElementById('cfg-' + key);
+    const el = getConfigElement(key);
     if (!el) continue;
     let val = el.value;
     if (el.type === 'checkbox') {
@@ -633,10 +862,15 @@ function getFormConfig() {
     } else if (key === 'room_id') {
       cfg[key] = parseRoomIdValue(val);
       if (cfg[key]) el.value = String(cfg[key]);
+    } else if (key === 'asr_room_id') {
+      cfg[key] = parseRoomIdValue(val);
+    } else if (key === 'asr_vad_silence_ms') {
+      const clamped = clampVadSilenceMs(val);
+      cfg[key] = clamped;
+      el.value = String(clamped);
     } else if (el.tagName === 'SELECT' && (val === 'true' || val === 'false')) {
       cfg[key] = val === 'true';
-    } else if (key.includes('_count') || key.includes('_sec') || key.includes('_limit')
-               || key.includes('_tokens') || key.includes('_chars') || key === 'timeout_sec') {
+    } else if (INT_CONFIG_KEYS.has(key)) {
       cfg[key] = parseInt(val, 10) || 0;
     } else {
       cfg[key] = val;
@@ -648,32 +882,63 @@ function getFormConfig() {
   return cfg;
 }
 
-function fillForm(cfg) {
+function fillForm(cfg, options) {
   if (!cfg || Object.keys(cfg).length === 0) return;
-  apiKeyProfiles = normalizeApiKeyProfiles(cfg.api_key_profiles);
-  for (const key of CONFIG_KEYS) {
-    const el = document.getElementById('cfg-' + key);
-    if (!el || cfg[key] === undefined) continue;
-    if (el.type === 'checkbox') el.checked = cfg[key] === true;
-    else el.value = typeof cfg[key] === 'boolean' ? (cfg[key] ? 'true' : 'false') : String(cfg[key]);
-  }
-  renderApiKeyProfiles(cfg.active_api_key_profile || apiKeyProfiles[0]?.name || '');
-  normalizeRoomIdInput();
-  refreshAllCustomSelects();
-  configLoaded = true;
-  // auto-extract bili_jct
-  const cookieRaw = cfg.cookie_raw || '';
-  if (cookieRaw && !cfg.bili_jct) {
-    const match = cookieRaw.match(/bili_jct=([^;]+)/);
-    if (match) document.getElementById('cfg-bili_jct').value = match[1];
+  const force = Boolean(options?.force);
+  isFillingForm = true;
+  try {
+    apiKeyProfiles = normalizeApiKeyProfiles(cfg.api_key_profiles);
+    for (const key of CONFIG_KEYS) {
+      const isAsrField = Object.prototype.hasOwnProperty.call(ASR_FIELD_MAP, key);
+      if (isAsrField && asrFormTouched && !force) continue;
+      const el = getConfigElement(key);
+      if (!el) continue;
+
+      if (key === 'asr_room_id') {
+        const asrRoom = parseRoomIdValue(cfg.asr_room_id);
+        const fallbackRoom = parseRoomIdValue(cfg.room_id);
+        if (asrRoom) {
+          el.value = String(asrRoom);
+        } else if (fallbackRoom && (force || !el.value.trim())) {
+          el.value = String(fallbackRoom);
+        }
+        continue;
+      }
+
+      if (cfg[key] === undefined || cfg[key] === null) continue;
+      if (el.type === 'checkbox') {
+        el.checked = cfg[key] === true;
+      } else {
+        el.value = typeof cfg[key] === 'boolean' ? (cfg[key] ? 'true' : 'false') : String(cfg[key]);
+      }
+    }
+    renderApiKeyProfiles(cfg.active_api_key_profile || apiKeyProfiles[0]?.name || '');
+    normalizeRoomIdInput();
+    updateAsrTuningSummary();
+    refreshAllCustomSelects();
+    configLoaded = true;
+    setConfigDirty(false);
+    // auto-extract bili_jct
+    const cookieRaw = cfg.cookie_raw || '';
+    if (cookieRaw && !cfg.bili_jct) {
+      const match = cookieRaw.match(/bili_jct=([^;]+)/);
+      if (match) document.getElementById('cfg-bili_jct').value = match[1];
+    }
+  } finally {
+    isFillingForm = false;
   }
 }
 
-async function loadConfig() {
+async function loadConfig(options) {
+  const force = Boolean(options?.force);
+  if (!force && configLoaded && configDirty) return;
   try {
     const resp = await fetch('/api/config');
     const data = await resp.json();
-    if (data.ok) fillForm(data.config);
+    if (data.ok) {
+      if (force) asrFormTouched = false;
+      fillForm(data.config, { force });
+    }
   } catch (e) { console.error('Load config error:', e); }
 }
 
@@ -689,6 +954,7 @@ async function saveConfig(options) {
     const data = await resp.json();
     if (data.ok) {
       configLoaded = true;
+      setConfigDirty(false);
       if (!opts.silent) toast('配置已保存', 'success');
     } else if (!opts.silent) {
       toast('保存失败: ' + data.error, 'error');
@@ -698,6 +964,32 @@ async function saveConfig(options) {
     if (!opts.silent) toast('网络错误: ' + e.message, 'error');
     return { ok: false, error: e.message };
   }
+}
+
+async function saveAsrSettings() {
+  const result = await saveConfig({ silent: true });
+  if (result.ok) {
+    asrFormTouched = false;
+    updateAsrTuningSummary();
+    toast('识别参数已保存', 'success');
+  } else {
+    toast('识别参数保存失败: ' + (result.error || '未知错误'), 'error');
+  }
+  return result;
+}
+
+function syncAsrRoomFromBasic() {
+  const basicEl = document.getElementById('cfg-room_id');
+  const asrRoomEl = document.getElementById('asr-room');
+  if (!asrRoomEl || asrRoomEl.disabled) return;
+  const roomId = parseRoomIdValue(basicEl?.value);
+  if (!roomId) {
+    toast('请先在基本配置中填写有效的直播间 ID', 'error');
+    return;
+  }
+  asrRoomEl.value = String(roomId);
+  asrFormTouched = true;
+  toast(`已同步直播间 ${roomId}`, 'info');
 }
 
 
@@ -795,16 +1087,17 @@ async function updateMonitorButtons() {
     const btnStart = document.getElementById('btn-start');
     const btnStop = document.getElementById('btn-stop');
     const badge = document.getElementById('monitor-status');
-    const pulse = document.querySelector('.status-pulse');
-    const label = document.querySelector('.status-label');
+    const pulse = document.querySelector('#sidebar-status .status-pulse');
+    const label = document.querySelector('#sidebar-status .status-label');
 
     if (data.running) {
       btnStart.style.display = 'none';
       btnStop.style.display = 'inline-flex';
-      badge.textContent = '运行中 · ' + formatRoomDisplay(data);
+      const roomText = formatRoomDisplay(data);
+      badge.textContent = roomText ? ('运行中 · ' + roomText) : '运行中';
       badge.className = 'badge live';
-      pulse.className = 'status-pulse live';
-      label.textContent = '运行中';
+      if (pulse) pulse.className = 'status-pulse live';
+      if (label) label.textContent = roomText ? ('运行中 · ' + roomText) : '运行中';
     } else {
       btnStart.style.display = 'inline-flex';
       btnStop.style.display = 'none';
@@ -812,8 +1105,8 @@ async function updateMonitorButtons() {
       btnStart.textContent = '启动机器人';
       badge.textContent = '未启动';
       badge.className = 'badge';
-      pulse.className = 'status-pulse';
-      label.textContent = '未启动';
+      if (pulse) pulse.className = 'status-pulse';
+      if (label) label.textContent = '未启动';
     }
   } catch (e) { console.error('Status error:', e); }
 }
@@ -822,6 +1115,11 @@ async function updateMonitorButtons() {
 // ======================== WebSocket Monitor ========================
 
 let logCount = 0;
+let logUnreadCount = 0;
+let monitorFilter = 'all';
+let monitorHideIgnored = false;
+let monitorSplitAsr = false;
+let monitorSubtitleUnreadCount = 0;
 
 const VOICE_DIALOGUE_STAGES = {
   detected: { prefix: '检测到语音点名' },
@@ -836,6 +1134,68 @@ const VOICE_DIALOGUE_STAGES = {
   sent: { prefix: '语音回复已发送' },
   failed: { prefix: '语音回复失败', level: 'error' },
 };
+
+function isNearBottom(el, threshold = 48) {
+  if (!el) return true;
+  return (el.scrollHeight - el.scrollTop - el.clientHeight) <= threshold;
+}
+
+function updateScrollBottomButton(btnId, unreadCount, noun) {
+  const btn = document.getElementById(btnId);
+  if (!btn) return;
+  if (unreadCount > 0) {
+    btn.textContent = `↓ 有 ${unreadCount} 条新${noun}，回到底部`;
+    btn.classList.add('visible');
+  } else {
+    btn.classList.remove('visible');
+  }
+}
+
+function setMonitorFilter(filter) {
+  monitorFilter = filter || 'all';
+  const container = document.getElementById('log-container');
+  if (container) container.dataset.filter = monitorFilter;
+  document.querySelectorAll('#monitor-filter-group .filter-pill').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.filter === monitorFilter);
+  });
+}
+
+function toggleHideIgnored() {
+  monitorHideIgnored = !monitorHideIgnored;
+  const container = document.getElementById('log-container');
+  const btn = document.getElementById('btn-hide-ignored');
+  if (container) container.dataset.hideIgnored = monitorHideIgnored ? 'true' : 'false';
+  if (btn) btn.setAttribute('aria-pressed', monitorHideIgnored ? 'true' : 'false');
+}
+
+function clearMonitorLogs() {
+  const container = document.getElementById('log-container');
+  if (container) {
+    container.querySelectorAll('.log-line').forEach(line => line.remove());
+  }
+  logCount = 0;
+  logUnreadCount = 0;
+  const counter = document.getElementById('log-count');
+  if (counter) counter.textContent = '0 条消息';
+  const emptyEl = document.getElementById('log-empty');
+  if (emptyEl) emptyEl.style.display = 'flex';
+  updateScrollBottomButton('btn-log-scroll-bottom', 0, '消息');
+  fetch('/api/monitor/clear', { method: 'POST' }).catch(() => {});
+}
+
+function scrollMonitorToBottom() {
+  const container = document.getElementById('log-container');
+  if (container) container.scrollTop = container.scrollHeight;
+  logUnreadCount = 0;
+  updateScrollBottomButton('btn-log-scroll-bottom', 0, '消息');
+}
+
+function scrollMonitorSubtitleToBottom() {
+  const container = document.getElementById('monitor-subtitle-container');
+  if (container) container.scrollTop = container.scrollHeight;
+  monitorSubtitleUnreadCount = 0;
+  updateScrollBottomButton('btn-monitor-subtitle-scroll-bottom', 0, '字幕');
+}
 
 function connectMonitorWS() {
   if (monitorReconnectTimer) return;
@@ -882,16 +1242,20 @@ function connectMonitorWS() {
 
 function handleWSMessage(msg) {
   const container = document.getElementById('log-container');
+  if (!container) return;
+  const shouldStick = isNearBottom(container);
   const emptyEl = document.getElementById('log-empty');
-  if (emptyEl) emptyEl.style.display = 'none';
 
   if (msg.type === 'system') {
+    if (emptyEl) emptyEl.style.display = 'none';
     addLogLine('info', msg.data.msg, msg.data.level);
   } else if (msg.type === 'danmaku') {
+    if (emptyEl) emptyEl.style.display = 'none';
     addLogLine(msg.data.kind, `${msg.data.user}: ${msg.data.text}`);
   } else if (msg.type === 'voice_dialogue') {
     const stage = VOICE_DIALOGUE_STAGES[msg.data?.stage];
     if (!stage) return;
+    if (emptyEl) emptyEl.style.display = 'none';
     const text = msg.data.stage === 'sent'
       ? stage.prefix
       : `${stage.prefix} · ${String(msg.data.message || '')}`;
@@ -899,11 +1263,20 @@ function handleWSMessage(msg) {
   } else if (msg.type === 'status') {
     updateMonitorButtons();
     return;
+  } else {
+    return;
   }
 
   logCount++;
   document.getElementById('log-count').textContent = logCount + ' 条消息';
-  container.scrollTop = container.scrollHeight;
+  if (shouldStick) {
+    container.scrollTop = container.scrollHeight;
+    logUnreadCount = 0;
+    updateScrollBottomButton('btn-log-scroll-bottom', 0, '消息');
+  } else {
+    logUnreadCount += 1;
+    updateScrollBottomButton('btn-log-scroll-bottom', logUnreadCount, '消息');
+  }
 }
 
 function addLogLine(kind, text, level) {
@@ -933,11 +1306,15 @@ function addLogLine(kind, text, level) {
   }
 
   div.className = cls;
+  div.dataset.kind = String(kind || '');
   div.innerHTML = `<span class="ts">${ts}</span><span>${esc(text)}</span>`;
   container.appendChild(div);
 
-  // Keep DOM under 500 lines
-  while (container.children.length > 500) container.firstChild.remove();
+  // Keep DOM under 500 log lines without removing #log-empty
+  const lines = container.querySelectorAll('.log-line');
+  for (let i = 0; i < lines.length - 500; i++) {
+    lines[i].remove();
+  }
 }
 
 function esc(str) {
@@ -947,10 +1324,118 @@ function esc(str) {
 }
 
 
+// ======================== ASR Diagnostics ========================
+
+let asrDiagChecked = false;
+let asrDiagAbortController = null;
+
+function hideAsrDiagnostics() {
+  const bar = document.getElementById('asr-diag-bar');
+  const pill = document.getElementById('asr-diag-pill');
+  if (bar) bar.setAttribute('hidden', '');
+  if (pill) pill.setAttribute('hidden', '');
+}
+
+function diagFlagAvailable(value) {
+  if (value && typeof value === 'object') return value.available === true;
+  return value === true;
+}
+
+function renderAsrDiagnostics(data) {
+  const bar = document.getElementById('asr-diag-bar');
+  const badgesEl = document.getElementById('asr-diag-badges');
+  const errorsEl = document.getElementById('asr-diag-errors');
+  const pill = document.getElementById('asr-diag-pill');
+  if (!bar || !badgesEl || !errorsEl) return;
+
+  badgesEl.textContent = '';
+  errorsEl.textContent = '';
+
+  const cudaObj = data?.cuda && typeof data.cuda === 'object' ? data.cuda : null;
+  const gpuName = String(data?.gpu_name || cudaObj?.gpu_name || '').trim();
+  const gpuMem = Number(data?.gpu_memory_mib ?? cudaObj?.gpu_memory_mib) || 0;
+  const cudaOk = diagFlagAvailable(data?.cuda);
+  const ffmpegOk = diagFlagAvailable(data?.ffmpeg);
+  const fwOk = diagFlagAvailable(data?.faster_whisper);
+  const ct2Ok = diagFlagAvailable(data?.ctranslate2);
+  const errors = Array.isArray(data?.errors) ? data.errors.map(e => String(e || '').trim()).filter(Boolean) : [];
+
+  const items = [];
+  if (gpuName) {
+    const memText = gpuMem > 0 ? ` (${(gpuMem / 1024).toFixed(1)} GB)` : '';
+    items.push({ label: `显卡 · ${gpuName}${memText}`, ok: cudaOk });
+  }
+  items.push({ label: cudaOk ? '显卡加速 · CUDA 就绪' : '显卡加速 · CUDA 不可用', ok: cudaOk });
+  items.push({ label: ffmpegOk ? '音频组件 · FFmpeg 就绪' : '音频组件 · FFmpeg 缺失', ok: ffmpegOk });
+  items.push({ label: fwOk ? '语音引擎就绪' : '语音引擎缺失', ok: fwOk });
+  if (data?.ctranslate2 !== undefined) {
+    items.push({ label: ct2Ok ? '推理加速库就绪' : '推理加速库缺失', ok: ct2Ok });
+  }
+
+  items.forEach(item => {
+    const span = document.createElement('span');
+    span.className = `asr-diag-badge ${item.ok ? 'ok' : 'err'}`;
+    span.textContent = `${item.ok ? '✓' : '✕'} ${item.label}`;
+    badgesEl.appendChild(span);
+  });
+
+  if (errors.length > 0) {
+    errorsEl.textContent = errors.join('；');
+    errorsEl.removeAttribute('hidden');
+  } else {
+    errorsEl.setAttribute('hidden', '');
+  }
+
+  bar.removeAttribute('hidden');
+  if (pill) {
+    const allReady = data?.ok === true && cudaOk && ffmpegOk && fwOk;
+    pill.className = `asr-diag-pill ${allReady ? 'ok' : (cudaOk ? 'warn' : 'err')}`;
+    pill.textContent = allReady
+      ? (gpuName ? `环境就绪 · ${gpuName}` : '环境就绪')
+      : '环境待检查';
+    pill.removeAttribute('hidden');
+  }
+}
+
+async function fetchAsrDiagnostics(options) {
+  asrDiagChecked = true;
+  if (asrDiagAbortController) {
+    try { asrDiagAbortController.abort(); } catch (e) {}
+  }
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  asrDiagAbortController = controller;
+  try {
+    const resp = await fetch('/api/asr/diagnostics', {
+      cache: 'no-store',
+      signal: controller ? controller.signal : undefined,
+    });
+    if (!resp.ok) {
+      hideAsrDiagnostics();
+      return;
+    }
+    const data = await resp.json();
+    if (!data || typeof data !== 'object') {
+      hideAsrDiagnostics();
+      return;
+    }
+    renderAsrDiagnostics(data);
+    if (options?.manual) {
+      toast(data.ok ? '语音识别运行环境就绪' : '检测到部分语音依赖异常，请展开查看', data.ok ? 'success' : 'info');
+    }
+  } catch (e) {
+    if (e?.name !== 'AbortError') hideAsrDiagnostics();
+  } finally {
+    if (asrDiagAbortController === controller) asrDiagAbortController = null;
+  }
+}
+
+
 // ======================== ASR Subtitles ========================
 
 let wsAsr = null;
 let asrSubtitleCount = 0;
+let asrSubtitleUnreadCount = 0;
+let asrSubtitleItems = [];
 let asrTranscriptIds = new Set();
 let asrReconnectTimer = null;
 let asrStableTimer = null;
@@ -972,6 +1457,51 @@ function asrLanguageLabel(value) {
   return ({ zh: '中文', ja: '日语', en: '英语', auto: '自动识别' })[value] || '中文';
 }
 
+function renderSidebarAsrStatus(state, room, lastError) {
+  const pulse = document.getElementById('sidebar-asr-pulse');
+  const label = document.getElementById('sidebar-asr-label');
+  const miniBadge = document.getElementById('monitor-asr-badge');
+  if (!pulse || !label) return;
+
+  let pulseClass = 'status-pulse';
+  let text = '语音未启动';
+  let miniText = '未启动';
+  let miniClass = 'monitor-mini-badge';
+
+  if (state === 'running') {
+    pulseClass = 'status-pulse live';
+    text = room ? `语音监听中 · ${room}` : '语音监听中';
+    miniText = room ? `监听中 · ${room}` : '监听中';
+    miniClass = 'monitor-mini-badge live';
+  } else if (state === 'starting' || state === 'loading_model' || state === 'connecting') {
+    pulseClass = 'status-pulse warn';
+    text = '语音启动中...';
+    miniText = '启动中...';
+    miniClass = 'monitor-mini-badge reconnecting';
+  } else if (state === 'reconnecting') {
+    pulseClass = 'status-pulse warn';
+    text = '语音重连中...';
+    miniText = '重连中...';
+    miniClass = 'monitor-mini-badge reconnecting';
+  } else if (state === 'stopping') {
+    pulseClass = 'status-pulse warn';
+    text = '语音停止中...';
+    miniText = '停止中...';
+  } else if (state === 'error' || (state === 'stopped' && lastError && !lastError.retryable)) {
+    pulseClass = 'status-pulse err';
+    text = '语音异常';
+    miniText = '异常';
+    miniClass = 'monitor-mini-badge error';
+  }
+
+  pulse.className = pulseClass;
+  label.textContent = text;
+  if (miniBadge) {
+    miniBadge.textContent = miniText;
+    miniBadge.className = miniClass;
+  }
+}
+
 function renderAsrStatus(data) {
   const btnStart = document.getElementById('btn-asr-start');
   const btnStop = document.getElementById('btn-asr-stop');
@@ -981,9 +1511,19 @@ function renderAsrStatus(data) {
   const promptInput = document.getElementById('asr-initial-prompt');
   if (!btnStart || !btnStop || !badge || !roomInput || !languageSelect || !promptInput) return;
 
+  const modelSelect = document.getElementById('asr-model');
+  const computeTypeSelect = document.getElementById('asr-compute-type');
+  const segModeSelect = document.getElementById('asr-segmentation-mode');
+  const vadSilenceInput = document.getElementById('asr-vad-silence-ms');
+  const hotwordsInput = document.getElementById('asr-hotwords');
+  const audioEnhanceInput = document.getElementById('asr-audio-enhance');
+  const contextCarryInput = document.getElementById('asr-context-carry');
+  const syncRoomBtn = document.getElementById('btn-asr-sync-room');
+
   const state = String(data?.state || 'stopped');
   const room = formatRoomDisplay(data);
   const language = asrLanguageLabel(data?.language);
+  const model = String(data?.model || '').trim();
   const lastError = data?.last_error && typeof data.last_error === 'object'
     ? data.last_error
     : null;
@@ -1005,8 +1545,20 @@ function renderAsrStatus(data) {
     btnStop.textContent = text;
   };
   const inputsDisabled = !['stopped', 'error'].includes(state);
-  for (const input of [roomInput, languageSelect, promptInput]) {
-    input.disabled = inputsDisabled;
+  const allInputs = [
+    roomInput, languageSelect, promptInput,
+    modelSelect, computeTypeSelect, segModeSelect,
+    vadSilenceInput, hotwordsInput, audioEnhanceInput,
+    contextCarryInput, syncRoomBtn,
+  ];
+  for (const input of allInputs) {
+    if (input) input.disabled = inputsDisabled;
+  }
+  document.querySelectorAll('[data-asr-preset]').forEach(btn => {
+    btn.disabled = inputsDisabled;
+  });
+  for (const sel of [languageSelect, modelSelect, computeTypeSelect, segModeSelect]) {
+    if (sel) syncCustomSelectDisabled(sel);
   }
 
   if (state === 'starting') {
@@ -1024,7 +1576,7 @@ function renderAsrStatus(data) {
     badge.className = 'badge';
   } else if (state === 'running') {
     showStop();
-    badge.textContent = room ? `监听中 · ${room} · ${language}` : `监听中 · ${language}`;
+    badge.textContent = ['监听中', room, language, asrModelLabel(model)].filter(Boolean).join(' · ');
     badge.className = 'badge live';
   } else if (state === 'reconnecting') {
     showStop();
@@ -1048,6 +1600,8 @@ function renderAsrStatus(data) {
     badge.textContent = '未启动';
     badge.className = 'badge';
   }
+
+  renderSidebarAsrStatus(state, room, lastError);
 }
 
 async function updateAsrControls() {
@@ -1066,6 +1620,14 @@ async function startAsr() {
   const roomInput = document.getElementById('asr-room');
   const languageSelect = document.getElementById('asr-language');
   const promptInput = document.getElementById('asr-initial-prompt');
+  const modelSelect = document.getElementById('asr-model');
+  const computeTypeSelect = document.getElementById('asr-compute-type');
+  const segModeSelect = document.getElementById('asr-segmentation-mode');
+  const audioEnhanceInput = document.getElementById('asr-audio-enhance');
+  const hotwordsInput = document.getElementById('asr-hotwords');
+  const vadSilenceInput = document.getElementById('asr-vad-silence-ms');
+  const contextCarryInput = document.getElementById('asr-context-carry');
+
   const roomId = normalizeAsrRoomId(roomInput?.value);
   if (!roomId) {
     toast('请填写正确的直播间号或直播链接', 'error');
@@ -1073,9 +1635,18 @@ async function startAsr() {
   }
   const language = String(languageSelect?.value || 'zh').trim();
   const initialPrompt = String(promptInput?.value || '').trim().slice(0, 500);
+  const model = String(modelSelect?.value || 'turbo').trim();
+  const computeType = String(computeTypeSelect?.value || 'float16').trim();
+  const segmentationMode = String(segModeSelect?.value || 'vad').trim();
+  const audioEnhance = audioEnhanceInput ? audioEnhanceInput.checked : true;
+  const hotwords = String(hotwordsInput?.value || '').trim();
+  const vadSilenceMs = clampVadSilenceMs(vadSilenceInput?.value);
+  const contextCarry = contextCarryInput ? contextCarryInput.checked : true;
+
   roomInput.value = String(roomId);
   promptInput.value = initialPrompt;
-  renderAsrStatus({ state: 'starting', running: true, language });
+  if (vadSilenceInput) vadSilenceInput.value = String(vadSilenceMs);
+  renderAsrStatus({ state: 'starting', running: true, language, model });
 
   try {
     const response = await fetch('/api/asr/start', {
@@ -1085,6 +1656,13 @@ async function startAsr() {
         room_id: roomId,
         language,
         initial_prompt: initialPrompt,
+        model,
+        compute_type: computeType,
+        segmentation_mode: segmentationMode,
+        audio_enhance: audioEnhance,
+        hotwords,
+        vad_silence_ms: vadSilenceMs,
+        context_carry: contextCarry,
       }),
     });
     const data = await response.json();
@@ -1143,7 +1721,7 @@ function connectAsrWS() {
       clearTimeout(asrStableTimer);
       asrStableTimer = null;
     }
-    if (!asrExplicitPageUnload && (currentPage === 'asr' || asrRunning) && !asrReconnectTimer) {
+    if (!asrExplicitPageUnload && (currentPage === 'asr' || asrRunning || monitorSplitAsr) && !asrReconnectTimer) {
       const delay = asrReconnectDelay(asrReconnectAttempt);
       asrReconnectAttempt += 1;
       asrReconnectTimer = setTimeout(() => {
@@ -1192,6 +1770,21 @@ function subtitleLatency(createdAt) {
   return `延迟 ${Math.max(0, (Date.now() - receivedAt) / 1000).toFixed(1)}s`;
 }
 
+function buildSubtitleNode(item, transcriptKey) {
+  const line = document.createElement('div');
+  line.className = 'subtitle-line';
+  line.dataset.subtitleId = transcriptKey;
+  line.title = '点击复制字幕文本';
+  const timestamp = document.createElement('span');
+  timestamp.className = 'subtitle-time';
+  timestamp.textContent = `${formatSubtitleTime(item.start_ms)}–${formatSubtitleTime(item.end_ms)} · ${subtitleLatency(item.created_at)}`;
+  const text = document.createElement('span');
+  text.className = 'subtitle-text';
+  text.textContent = item.text;
+  line.append(timestamp, text);
+  return line;
+}
+
 function appendSubtitle(data) {
   const container = document.getElementById('subtitle-container');
   const empty = document.getElementById('subtitle-empty');
@@ -1200,20 +1793,26 @@ function appendSubtitle(data) {
   const transcriptId = String(data?.id ?? '');
   const transcriptKey = generation && transcriptId ? `${generation}:${transcriptId}` : '';
   if (!transcriptKey || asrTranscriptIds.has(transcriptKey)) return;
+
+  const shouldStick = isNearBottom(container);
   if (empty) empty.style.display = 'none';
 
-  const line = document.createElement('div');
-  line.className = 'subtitle-line';
-  line.dataset.subtitleId = transcriptKey;
-  const timestamp = document.createElement('span');
-  timestamp.className = 'subtitle-time';
-  timestamp.textContent = `${formatSubtitleTime(data?.start_ms)}–${formatSubtitleTime(data?.end_ms)} · ${subtitleLatency(data?.created_at)}`;
-  const text = document.createElement('span');
-  text.className = 'subtitle-text';
-  text.textContent = String(data?.text || '');
-  line.append(timestamp, text);
+  const item = {
+    key: transcriptKey,
+    start_ms: Math.max(0, Number(data?.start_ms) || 0),
+    end_ms: Math.max(0, Number(data?.end_ms) || 0),
+    text: String(data?.text || ''),
+    created_at: String(data?.created_at || ''),
+  };
+  const line = buildSubtitleNode(item, transcriptKey);
+  const query = String(document.getElementById('subtitle-search')?.value || '').trim().toLowerCase();
+  if (query && !item.text.toLowerCase().includes(query)) {
+    line.classList.add('filtered-out');
+  }
+
   container.appendChild(line);
   asrTranscriptIds.add(transcriptKey);
+  asrSubtitleItems.push(item);
   asrSubtitleCount += 1;
   while (asrSubtitleCount > 500) {
     const oldest = container.querySelector('.subtitle-line');
@@ -1221,9 +1820,21 @@ function appendSubtitle(data) {
     asrTranscriptIds.delete(oldest.dataset.subtitleId);
     oldest.remove();
     asrSubtitleCount -= 1;
+    if (asrSubtitleItems.length > 500) asrSubtitleItems.shift();
   }
   document.getElementById('subtitle-count').textContent = `${asrSubtitleCount} 条字幕`;
-  container.scrollTop = container.scrollHeight;
+  if (shouldStick) {
+    container.scrollTop = container.scrollHeight;
+    asrSubtitleUnreadCount = 0;
+    updateScrollBottomButton('btn-subtitle-scroll-bottom', 0, '字幕');
+  } else {
+    asrSubtitleUnreadCount += 1;
+    updateScrollBottomButton('btn-subtitle-scroll-bottom', asrSubtitleUnreadCount, '字幕');
+  }
+
+  if (monitorSplitAsr) {
+    appendMonitorSubtitleMirror(item, transcriptKey);
+  }
 }
 
 function clearSubtitles() {
@@ -1231,10 +1842,250 @@ function clearSubtitles() {
   if (!container) return;
   container.querySelectorAll('.subtitle-line').forEach(line => line.remove());
   asrSubtitleCount = 0;
+  asrSubtitleUnreadCount = 0;
+  asrSubtitleItems = [];
   asrTranscriptIds.clear();
   document.getElementById('subtitle-count').textContent = '0 条字幕';
   const empty = document.getElementById('subtitle-empty');
   if (empty) empty.style.display = 'flex';
+  updateScrollBottomButton('btn-subtitle-scroll-bottom', 0, '字幕');
+
+  const mirror = document.getElementById('monitor-subtitle-container');
+  if (mirror) {
+    mirror.querySelectorAll('.subtitle-line').forEach(line => line.remove());
+  }
+  monitorSubtitleUnreadCount = 0;
+  const mirrorEmpty = document.getElementById('monitor-subtitle-empty');
+  if (mirrorEmpty) mirrorEmpty.style.display = 'flex';
+  updateScrollBottomButton('btn-monitor-subtitle-scroll-bottom', 0, '字幕');
+}
+
+
+// ======================== Subtitle Tools, Split Pane & Init ========================
+
+function scrollSubtitleToBottom() {
+  const container = document.getElementById('subtitle-container');
+  if (container) container.scrollTop = container.scrollHeight;
+  asrSubtitleUnreadCount = 0;
+  updateScrollBottomButton('btn-subtitle-scroll-bottom', 0, '字幕');
+}
+
+function appendMonitorSubtitleMirror(item, transcriptKey) {
+  const mirror = document.getElementById('monitor-subtitle-container');
+  const mirrorEmpty = document.getElementById('monitor-subtitle-empty');
+  if (!mirror) return;
+  const shouldStick = isNearBottom(mirror);
+  if (mirrorEmpty) mirrorEmpty.style.display = 'none';
+  mirror.appendChild(buildSubtitleNode(item, transcriptKey));
+  const lines = mirror.querySelectorAll('.subtitle-line');
+  for (let i = 0; i < lines.length - 500; i++) {
+    lines[i].remove();
+  }
+  if (shouldStick) {
+    mirror.scrollTop = mirror.scrollHeight;
+    monitorSubtitleUnreadCount = 0;
+    updateScrollBottomButton('btn-monitor-subtitle-scroll-bottom', 0, '字幕');
+  } else {
+    monitorSubtitleUnreadCount += 1;
+    updateScrollBottomButton('btn-monitor-subtitle-scroll-bottom', monitorSubtitleUnreadCount, '字幕');
+  }
+}
+
+function syncMonitorSubtitlePane() {
+  const mirror = document.getElementById('monitor-subtitle-container');
+  const mirrorEmpty = document.getElementById('monitor-subtitle-empty');
+  if (!mirror) return;
+  mirror.querySelectorAll('.subtitle-line').forEach(line => line.remove());
+  if (asrSubtitleItems.length === 0) {
+    if (mirrorEmpty) mirrorEmpty.style.display = 'flex';
+    return;
+  }
+  if (mirrorEmpty) mirrorEmpty.style.display = 'none';
+  const fragment = document.createDocumentFragment();
+  asrSubtitleItems.forEach(item => {
+    fragment.appendChild(buildSubtitleNode(item, item.key));
+  });
+  mirror.appendChild(fragment);
+  mirror.scrollTop = mirror.scrollHeight;
+  monitorSubtitleUnreadCount = 0;
+  updateScrollBottomButton('btn-monitor-subtitle-scroll-bottom', 0, '字幕');
+}
+
+function toggleMonitorSplitAsr() {
+  monitorSplitAsr = !monitorSplitAsr;
+  const workspace = document.getElementById('monitor-workspace');
+  const pane = document.getElementById('monitor-asr-pane');
+  const btn = document.getElementById('btn-monitor-split-asr');
+  if (workspace) workspace.classList.toggle('split-asr', monitorSplitAsr);
+  if (pane) {
+    if (monitorSplitAsr) pane.removeAttribute('hidden');
+    else pane.setAttribute('hidden', '');
+  }
+  if (btn) btn.setAttribute('aria-pressed', monitorSplitAsr ? 'true' : 'false');
+  if (monitorSplitAsr) {
+    syncMonitorSubtitlePane();
+    updateAsrControls();
+    connectAsrWS();
+  }
+}
+
+function filterSubtitles() {
+  const container = document.getElementById('subtitle-container');
+  if (!container) return;
+  const query = String(document.getElementById('subtitle-search')?.value || '').trim().toLowerCase();
+  let visibleCount = 0;
+  container.querySelectorAll('.subtitle-line').forEach(line => {
+    const text = String(line.querySelector('.subtitle-text')?.textContent || '').toLowerCase();
+    const matched = !query || text.includes(query);
+    line.classList.toggle('filtered-out', !matched);
+    if (matched) visibleCount += 1;
+  });
+  const counter = document.getElementById('subtitle-count');
+  if (counter) {
+    counter.textContent = query
+      ? `${visibleCount} / ${asrSubtitleCount} 条字幕`
+      : `${asrSubtitleCount} 条字幕`;
+  }
+}
+
+function formatSrtTimestamp(milliseconds) {
+  const totalMs = Math.max(0, Math.floor(Number(milliseconds) || 0));
+  const hours = Math.floor(totalMs / 3600000);
+  const minutes = Math.floor((totalMs % 3600000) / 60000);
+  const seconds = Math.floor((totalMs % 60000) / 1000);
+  const ms = totalMs % 1000;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+function buildSubtitleExportContent(format) {
+  if (format === 'srt') {
+    return asrSubtitleItems.map((item, idx) => {
+      const endMs = Math.max(item.end_ms, item.start_ms + 500);
+      return `${idx + 1}\n${formatSrtTimestamp(item.start_ms)} --> ${formatSrtTimestamp(endMs)}\n${item.text}`;
+    }).join('\n\n') + '\n';
+  }
+  return asrSubtitleItems.map(item => `[${formatSubtitleTime(item.start_ms)}–${formatSubtitleTime(item.end_ms)}] ${item.text}`).join('\n') + '\n';
+}
+
+function exportSubtitles(format) {
+  if (asrSubtitleItems.length === 0) {
+    toast('当前没有可导出的字幕', 'info');
+    return;
+  }
+  const safeFormat = format === 'srt' ? 'srt' : 'txt';
+  const content = buildSubtitleExportContent(safeFormat);
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  link.href = url;
+  link.download = `subtitles-${stamp}.${safeFormat}`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast(`已导出 ${asrSubtitleItems.length} 条字幕（.${safeFormat}）`, 'success');
+}
+
+function copySubtitleText(text) {
+  const content = String(text || '').trim();
+  if (!content) return;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    navigator.clipboard.writeText(content).then(
+      () => toast('已复制字幕文本', 'success'),
+      () => fallbackCopyText(content)
+    );
+    return;
+  }
+  fallbackCopyText(content);
+}
+
+function fallbackCopyText(content) {
+  const textarea = document.createElement('textarea');
+  textarea.value = content;
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  try {
+    document.execCommand('copy');
+    toast('已复制字幕文本', 'success');
+  } catch (e) {
+    toast('复制失败，请手动选中复制', 'error');
+  } finally {
+    textarea.remove();
+  }
+}
+
+function bindScrollAndInteractionListeners() {
+  const logContainer = document.getElementById('log-container');
+  if (logContainer) {
+    logContainer.addEventListener('scroll', () => {
+      if (isNearBottom(logContainer)) {
+        logUnreadCount = 0;
+        updateScrollBottomButton('btn-log-scroll-bottom', 0, '消息');
+      }
+    });
+  }
+
+  const subContainer = document.getElementById('subtitle-container');
+  if (subContainer) {
+    subContainer.addEventListener('scroll', () => {
+      if (isNearBottom(subContainer)) {
+        asrSubtitleUnreadCount = 0;
+        updateScrollBottomButton('btn-subtitle-scroll-bottom', 0, '字幕');
+      }
+    });
+    subContainer.addEventListener('click', event => {
+      const line = event.target.closest?.('.subtitle-line');
+      if (!line) return;
+      copySubtitleText(line.querySelector('.subtitle-text')?.textContent);
+    });
+  }
+
+  const mirrorContainer = document.getElementById('monitor-subtitle-container');
+  if (mirrorContainer) {
+    mirrorContainer.addEventListener('scroll', () => {
+      if (isNearBottom(mirrorContainer)) {
+        monitorSubtitleUnreadCount = 0;
+        updateScrollBottomButton('btn-monitor-subtitle-scroll-bottom', 0, '字幕');
+      }
+    });
+    mirrorContainer.addEventListener('click', event => {
+      const line = event.target.closest?.('.subtitle-line');
+      if (!line) return;
+      copySubtitleText(line.querySelector('.subtitle-text')?.textContent);
+    });
+  }
+
+  // Dirty-state detection on basic / persona / advanced config forms
+  ['page-basic', 'page-persona', 'page-advanced'].forEach(pageId => {
+    const pageEl = document.getElementById(pageId);
+    if (!pageEl) return;
+    const markDirty = event => {
+      if (isFillingForm) return;
+      const target = event.target;
+      if (!target || !target.id) return;
+      if (!target.id.startsWith('cfg-')) return;
+      setConfigDirty(true);
+    };
+    pageEl.addEventListener('input', markDirty);
+    pageEl.addEventListener('change', markDirty);
+  });
+
+  // Track user edits on ASR controls & keep tuning summary live
+  const asrPage = document.getElementById('page-asr');
+  if (asrPage) {
+    const onAsrEdit = event => {
+      if (isFillingForm) return;
+      const target = event.target;
+      if (!target || target.id === 'subtitle-search') return;
+      asrFormTouched = true;
+      updateAsrTuningSummary();
+    };
+    asrPage.addEventListener('input', onAsrEdit);
+    asrPage.addEventListener('change', onAsrEdit);
+  }
 }
 
 window.addEventListener('beforeunload', () => {
@@ -1243,6 +2094,9 @@ window.addEventListener('beforeunload', () => {
   if (monitorStableTimer) clearTimeout(monitorStableTimer);
   if (wsMonitor) wsMonitor.close();
   asrExplicitPageUnload = true;
+  if (asrDiagAbortController) {
+    try { asrDiagAbortController.abort(); } catch (e) {}
+  }
   if (asrReconnectTimer) clearTimeout(asrReconnectTimer);
   if (asrStableTimer) clearTimeout(asrStableTimer);
   if (wsAsr) wsAsr.close();
@@ -1252,11 +2106,13 @@ window.addEventListener('beforeunload', () => {
 // ======================== Init ========================
 
 document.addEventListener('DOMContentLoaded', () => {
+  initLiteMotion();
   hydrateBackgroundAnime();
   applyAnimeMood(currentPage);
   hydrateSidebarAnime();
-  warmAnimeImages();
   initCustomSelects();
+  bindScrollAndInteractionListeners();
+  updateAsrTuningSummary();
   loadConfig();
   updateMonitorButtons();
   updateAsrControls();

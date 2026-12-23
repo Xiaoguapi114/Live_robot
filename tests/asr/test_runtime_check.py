@@ -1,7 +1,9 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import yaml
 
+from scripts import check_asr_runtime
 from scripts.check_asr_runtime import collect_runtime_info
 
 
@@ -56,4 +58,35 @@ def test_environment_exactly_pins_the_runtime_validated_by_acceptance():
         "beautifulsoup4==4.15.0",
         "pyyaml==6.0.3",
         "keyring==25.6.0",
+    }
+
+
+def test_cuda_info_reports_gpu_name_and_memory_mib(monkeypatch):
+    monkeypatch.setattr(check_asr_runtime.shutil, "which", lambda _name: "nvidia-smi")
+
+    def fake_run(argv, **_kwargs):
+        if "--query-gpu=count" in argv:
+            return SimpleNamespace(returncode=0, stdout="1\n")
+        if "--query-gpu=name,memory.total" in argv:
+            return SimpleNamespace(returncode=0, stdout="NVIDIA GeForce RTX 4060, 8188\n")
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    monkeypatch.setattr(check_asr_runtime.subprocess, "run", fake_run)
+
+    assert check_asr_runtime._cuda_info() == {
+        "available": True,
+        "device_count": 1,
+        "gpu_name": "NVIDIA GeForce RTX 4060",
+        "gpu_memory_mib": 8188,
+    }
+
+
+def test_cuda_info_returns_null_gpu_fields_when_nvidia_smi_missing(monkeypatch):
+    monkeypatch.setattr(check_asr_runtime.shutil, "which", lambda _name: None)
+
+    assert check_asr_runtime._cuda_info() == {
+        "available": False,
+        "device_count": 0,
+        "gpu_name": None,
+        "gpu_memory_mib": None,
     }

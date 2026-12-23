@@ -6,8 +6,10 @@ Web 版 Bilibili 直播间 AI 聊天机器人 — FastAPI 应用
 import asyncio
 import base64
 from collections import deque
+import contextlib
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import inspect
 import ipaddress
 import json
 import os
@@ -43,7 +45,23 @@ ASR_WS_QUEUE_MAXSIZE = 64
 ASR_WS_SEND_TIMEOUT_SECONDS = 0.5
 ASR_RECENT_EVENT_LIMIT = 200
 ASR_REPLAY_EVENT_LIMIT = 100
+MONITOR_RECENT_EVENT_LIMIT = 200
+MONITOR_REPLAY_EVENT_LIMIT = 100
+MONITOR_WS_SEND_TIMEOUT_SECONDS = 1.0
+ANIME_IMAGE_CACHE_TTL_SECONDS = 30.0
+QR_SESSION_TTL_SECONDS = 10 * 60
 _ASR_WS_STOP = object()
+_ASR_OPTION_ERROR_MESSAGES = {
+    "invalid_language": "语音识别语言无效",
+    "invalid_initial_prompt": "语音识别提示词无效",
+    "invalid_model": "语音识别模型无效",
+    "invalid_compute_type": "语音识别计算精度无效",
+    "invalid_segmentation_mode": "语音识别切分模式无效",
+    "invalid_hotwords": "语音识别热词无效",
+    "invalid_audio_enhance": "语音增强选项无效",
+    "invalid_vad_silence_ms": "VAD 静音时长参数无效",
+    "invalid_context_carry": "上下文衔接选项无效",
+}
 _BILIBILI_ROOM_URL = re.compile(
     r"^https?://(?:www\.)?live\.bilibili\.com/(?:blanc/)?(\d+)(?:[/?#].*)?$",
     flags=re.IGNORECASE,
@@ -332,10 +350,20 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         cleanup_error = None
+        broadcast_task = getattr(_app.state, "broadcast_task", None)
+        if broadcast_task is not None:
+            _app.state.broadcast_task = None
+            if not broadcast_task.done():
+                broadcast_task.cancel()
+            try:
+                await asyncio.gather(broadcast_task, return_exceptions=True)
+            except BaseException as exc:
+                cleanup_error = exc
         try:
             await _app.state.voice_dialogue_coordinator.close()
         except BaseException as exc:
-            cleanup_error = exc
+            if cleanup_error is None:
+                cleanup_error = exc
         try:
             await _app.state.asr_manager.close()
         except BaseException as exc:
@@ -365,12 +393,15 @@ templates = Jinja2Templates(directory=template_path)
 # 应用状态
 app.state.bot_running = False
 app.state.bot_tasks = []
+app.state.broadcast_task = None
 app.state.bot_instance = None
 app.state.bot_room_id = None
 app.state.bot_real_room_id = None
 app.state.output_queue = asyncio.Queue(maxsize=500)
 app.state.ws_clients = []
+app.state.monitor_recent_events = deque(maxlen=MONITOR_RECENT_EVENT_LIMIT)
 app.state.qr_sessions = {}
+app.state.anime_image_cache = {}
 app.state.asr_ws_clients = []
 app.state.asr_recent_events = deque(maxlen=ASR_RECENT_EVENT_LIMIT)
 app.state.asr_session_generation = None
@@ -381,12 +412,21 @@ app.state.bot_stopping = False
 
 
 def _voice_dialogue_runtime() -> VoiceDialogueRuntime:
-    return VoiceDialogueRuntime(
-        enabled=bot_engine.ENABLE_VOICE_MENTION_REPLY,
-        trigger_names=tuple(bot_engine.BOT_MENTION_NAMES),
-        bot_running=app.state.bot_running and not app.state.bot_stopping,
-        bot_real_room_id=app.state.bot_real_room_id,
-    )
+    kwargs = {
+        "enabled": bot_engine.ENABLE_VOICE_MENTION_REPLY,
+        "trigger_names": tuple(bot_engine.BOT_MENTION_NAMES),
+        "bot_running": app.state.bot_running and not app.state.bot_stopping,
+        "bot_real_room_id": app.state.bot_real_room_id,
+    }
+    try:
+        params = inspect.signature(VoiceDialogueRuntime).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "trigger_aliases" in params:
+        kwargs["trigger_aliases"] = tuple(bot_engine.VOICE_TRIGGER_ALIASES)
+    if "fuzzy_match" in params:
+        kwargs["fuzzy_match"] = bool(bot_engine.VOICE_FUZZY_MATCH)
+    return VoiceDialogueRuntime(**kwargs)
 
 
 def _submit_voice_reply(request: VoiceReplyRequest) -> str:
@@ -617,10 +657,25 @@ async def anime_image(tag: str = Query("waifu"), role: str = Query("hero")):
     if role not in ANIME_LOCAL_IMAGES:
         role = "hero"
 
+    cache_key = (tag, role)
+    now = time.monotonic()
+    if ANIME_REMOTE_PROVIDERS:
+        cached = app.state.anime_image_cache.get(cache_key)
+        if cached is not None:
+            expires_at, cached_providers, cached_payload = cached
+            if expires_at > now and cached_providers == ANIME_REMOTE_PROVIDERS:
+                return dict(cached_payload)
+
     errors = []
     for provider in ANIME_REMOTE_PROVIDERS:
         try:
-            return provider(tag, role)
+            payload = await asyncio.to_thread(provider, tag, role)
+            app.state.anime_image_cache[cache_key] = (
+                time.monotonic() + ANIME_IMAGE_CACHE_TTL_SECONDS,
+                ANIME_REMOTE_PROVIDERS,
+                dict(payload),
+            )
+            return payload
         except Exception as e:
             errors.append(f"{provider.__name__}: {e}")
 
@@ -629,23 +684,68 @@ async def anime_image(tag: str = Query("waifu"), role: str = Query("hero")):
 
 # ======================== QR 登录 ========================
 
-@app.post("/api/qr/generate")
-async def qr_generate():
-    """生成 Bilibili 扫码登录二维码。"""
+def _cleanup_expired_qr_sessions(now: Optional[float] = None) -> int:
+    current = time.time() if now is None else now
+    expired_keys = [
+        key
+        for key, info in list(app.state.qr_sessions.items())
+        if not isinstance(info, dict)
+        or (current - float(info.get("created_at", 0))) > QR_SESSION_TTL_SECONDS
+    ]
+    for key in expired_keys:
+        info = app.state.qr_sessions.pop(key, None)
+        session = info.get("session") if isinstance(info, dict) else None
+        if session is not None:
+            with contextlib.suppress(Exception):
+                session.close()
+    return len(expired_keys)
+
+
+def _generate_qr_session() -> tuple[requests.Session, dict]:
+    session = requests.Session()
+    session.headers.update({"User-Agent": UA})
     try:
-        session = requests.Session()
-        session.headers.update({"User-Agent": UA})
         resp = session.get(
             "https://passport.bilibili.com/x/passport-login/web/qrcode/generate",
             timeout=10,
         )
-        data = resp.json()
+        return session, resp.json()
+    except Exception:
+        with contextlib.suppress(Exception):
+            session.close()
+        raise
+
+
+def _poll_qr_session(session: requests.Session, qrcode_key: str) -> dict:
+    resp = session.get(
+        "https://passport.bilibili.com/x/passport-login/web/qrcode/poll",
+        params={"qrcode_key": qrcode_key},
+        timeout=10,
+    )
+    return resp.json()
+
+
+@app.post("/api/qr/generate")
+async def qr_generate(request: Request):
+    """生成 Bilibili 扫码登录二维码。"""
+    if not _local_request_allowed(request):
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "error": "扫码登录仅允许本机同源页面访问"},
+        )
+    _cleanup_expired_qr_sessions()
+    try:
+        session, data = await asyncio.to_thread(_generate_qr_session)
         if data.get("code") != 0:
+            with contextlib.suppress(Exception):
+                session.close()
             return {"ok": False, "error": f"Bilibili API 返回错误: {data}"}
 
         qrcode_key = data.get("data", {}).get("qrcode_key", "")
         qrcode_url = data.get("data", {}).get("url", "")
         if not qrcode_key or not qrcode_url:
+            with contextlib.suppress(Exception):
+                session.close()
             return {"ok": False, "error": "未获取到二维码信息"}
 
         # 保存 session 用于后续轮询
@@ -660,8 +760,14 @@ async def qr_generate():
 
 
 @app.post("/api/qr/poll")
-async def qr_poll(req: dict):
+async def qr_poll(request: Request, req: dict):
     """轮询扫码状态。"""
+    if not _local_request_allowed(request):
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "error": "扫码登录仅允许本机同源页面访问"},
+        )
+    _cleanup_expired_qr_sessions()
     qrcode_key = req.get("qrcode_key", "")
     if not qrcode_key:
         return {"ok": False, "error": "缺少 qrcode_key"}
@@ -672,12 +778,7 @@ async def qr_poll(req: dict):
 
     try:
         session = session_info["session"]
-        resp = session.get(
-            "https://passport.bilibili.com/x/passport-login/web/qrcode/poll",
-            params={"qrcode_key": qrcode_key},
-            timeout=10,
-        )
-        data = resp.json()
+        data = await asyncio.to_thread(_poll_qr_session, session, qrcode_key)
         code = data.get("data", {}).get("code", -1)
 
         if code == 0:
@@ -698,8 +799,10 @@ async def qr_poll(req: dict):
                         if k.strip() not in cookie_raw:
                             cookie_raw += f"; {k.strip()}={v.strip()}"
 
-            # 清理过期 session
-            del app.state.qr_sessions[qrcode_key]
+            # 清理已完成 session
+            app.state.qr_sessions.pop(qrcode_key, None)
+            with contextlib.suppress(Exception):
+                session.close()
 
             return {
                 "ok": True,
@@ -709,7 +812,9 @@ async def qr_poll(req: dict):
             }
         elif code == 86038:
             # 二维码已过期
-            del app.state.qr_sessions[qrcode_key]
+            app.state.qr_sessions.pop(qrcode_key, None)
+            with contextlib.suppress(Exception):
+                session.close()
             return {"ok": True, "status": "expired"}
         elif code == 86090:
             # 已扫码未确认
@@ -889,6 +994,77 @@ def _asr_error(status_code: int, code: str, message: str, **extra: object):
     )
 
 
+def _merge_default_hotwords(base_hotwords: str, config: dict) -> str:
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for raw in re.split(r"[\s,，\n]+", base_hotwords):
+        token = raw.strip()
+        if token and token not in seen:
+            seen.add(token)
+            tokens.append(token)
+    for key in ("bot_mention_names", "voice_trigger_aliases"):
+        value = config.get(key)
+        if not value:
+            continue
+        for item in bot_engine._as_string_list(value, []):
+            if item and item not in seen:
+                seen.add(item)
+                tokens.append(item)
+    merged = " ".join(tokens)
+    if len(merged) > 500:
+        merged = merged[:500].rstrip()
+    return merged
+
+
+async def _call_asr_manager_start(
+    manager: object,
+    room_id: int,
+    cookie: str,
+    language: str,
+    initial_prompt: str,
+    **extra_options: object,
+) -> dict:
+    start_fn = manager.start
+    try:
+        params = inspect.signature(start_fn).parameters
+        accepts_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+    except (TypeError, ValueError):
+        params = {}
+        accepts_var_kw = False
+
+    filtered_kwargs = {
+        key: value
+        for key, value in extra_options.items()
+        if accepts_var_kw or key in params
+    }
+    return await start_fn(room_id, cookie, language, initial_prompt, **filtered_kwargs)
+
+
+def _sanitize_diagnostics(value: object, depth: int = 0) -> object:
+    if depth >= 6:
+        return "[REDACTED]"
+    if isinstance(value, str):
+        return _safe_text(value, 500)
+    if isinstance(value, dict):
+        return {
+            _safe_text(str(key), 100): _sanitize_diagnostics(item, depth + 1)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_diagnostics(item, depth + 1) for item in value]
+    if value is None or type(value) in {bool, int, float}:
+        return value
+    return _safe_text(str(value), 200)
+
+
+def _collect_asr_runtime_diagnostics() -> dict:
+    from scripts.check_asr_runtime import collect_runtime_info
+
+    return collect_runtime_info(load_model=False)
+
+
 @app.post("/api/asr/start")
 async def start_asr(request: Request, req: dict):
     if not _local_request_allowed(request):
@@ -900,27 +1076,99 @@ async def start_asr(request: Request, req: dict):
     config = bot_engine.get_config_dict()
     if not isinstance(config, dict):
         config = {}
-    candidate = req.get("room_id") if "room_id" in req else config.get("room_id")
+    if "room_id" in req:
+        candidate = req.get("room_id")
+    else:
+        asr_cfg_room = config.get("asr_room_id")
+        candidate = asr_cfg_room if asr_cfg_room else config.get("room_id")
     try:
         room_id = _normalize_asr_room_id(candidate)
     except ValueError:
         return _asr_error(400, "invalid_room_id", "直播间号无效")
+
+    language_input = (
+        req.get("language") if "language" in req else config.get("asr_language", "zh")
+    )
+    prompt_input = (
+        req.get("initial_prompt")
+        if "initial_prompt" in req
+        else config.get("asr_initial_prompt", "")
+    )
+    model_input = (
+        req.get("model") if "model" in req else config.get("asr_model", "turbo")
+    )
+    compute_type_input = (
+        req.get("compute_type")
+        if "compute_type" in req
+        else config.get("asr_compute_type", "float16")
+    )
+    segmentation_mode_input = (
+        req.get("segmentation_mode")
+        if "segmentation_mode" in req
+        else config.get("asr_segmentation_mode", "vad")
+    )
+    audio_enhance_input = (
+        req.get("audio_enhance")
+        if "audio_enhance" in req
+        else config.get("asr_audio_enhance", True)
+    )
+    vad_silence_ms_input = (
+        req.get("vad_silence_ms")
+        if "vad_silence_ms" in req
+        else config.get("asr_vad_silence_ms", 600)
+    )
+    context_carry_input = (
+        req.get("context_carry")
+        if "context_carry" in req
+        else config.get("asr_context_carry", True)
+    )
+
     try:
-        language = normalize_asr_language(req.get("language", "zh"))
-        initial_prompt = normalize_initial_prompt(req.get("initial_prompt", ""))
-    except AsrOptionError as error:
-        message = (
-            "语音识别语言无效"
-            if error.code == "invalid_language"
-            else "语音识别提示词无效"
+        language = normalize_asr_language(language_input)
+        initial_prompt = normalize_initial_prompt(prompt_input)
+        model = bot_engine.normalize_asr_model_option(model_input)
+        compute_type = bot_engine.normalize_asr_compute_type_option(compute_type_input)
+        segmentation_mode = bot_engine.normalize_asr_segmentation_mode_option(
+            segmentation_mode_input
         )
+        audio_enhance = bot_engine.normalize_asr_audio_enhance_option(
+            audio_enhance_input
+        )
+        vad_silence_ms = bot_engine.normalize_asr_vad_silence_ms_option(
+            vad_silence_ms_input
+        )
+        context_carry = bot_engine.normalize_asr_context_carry_option(
+            context_carry_input
+        )
+        raw_hotwords = (
+            req.get("hotwords")
+            if "hotwords" in req
+            else config.get("asr_hotwords", "")
+        )
+        base_hotwords = bot_engine.normalize_asr_hotwords_option(raw_hotwords)
+        hotwords = bot_engine.normalize_asr_hotwords_option(
+            _merge_default_hotwords(base_hotwords, config)
+        )
+    except AsrOptionError as error:
+        message = _ASR_OPTION_ERROR_MESSAGES.get(error.code, "语音识别参数无效")
         return _asr_error(400, error.code, message)
 
     configured_cookie = config.get("cookie_raw", bot_engine.COOKIE_RAW)
     cookie = configured_cookie if isinstance(configured_cookie, str) else ""
     try:
-        result = await app.state.asr_manager.start(
-            room_id, cookie, language, initial_prompt
+        result = await _call_asr_manager_start(
+            app.state.asr_manager,
+            room_id,
+            cookie,
+            language,
+            initial_prompt,
+            model=model,
+            compute_type=compute_type,
+            segmentation_mode=segmentation_mode,
+            audio_enhance=audio_enhance,
+            hotwords=hotwords,
+            vad_silence_ms=vad_silence_ms,
+            context_carry=context_carry,
         )
     except ValueError:
         return _asr_error(400, "invalid_room_id", "直播间号无效")
@@ -988,6 +1236,21 @@ async def asr_status():
     return _asr_status_snapshot()
 
 
+@app.get("/api/asr/diagnostics")
+async def asr_diagnostics(request: Request):
+    if not _local_request_allowed(request):
+        return _asr_error(
+            403,
+            "origin_forbidden",
+            "ASR 诊断仅允许本机同源页面访问",
+        )
+    try:
+        report = await asyncio.to_thread(_collect_asr_runtime_diagnostics)
+        return _sanitize_diagnostics(report)
+    except Exception:
+        return _asr_error(500, "diagnostics_failed", "ASR 运行环境诊断失败")
+
+
 @app.websocket("/ws/asr")
 async def ws_asr(ws: WebSocket):
     if not _local_request_allowed(ws):
@@ -1026,9 +1289,22 @@ async def ws_asr(ws: WebSocket):
 
 # ======================== 机器人控制 ========================
 
+def _resolve_real_room_id(room_id: int) -> int:
+    with requests.Session() as session:
+        session.headers.update(
+            {"User-Agent": bot_engine.UA, "Cookie": bot_engine.COOKIE_RAW}
+        )
+        return bot_engine.get_real_room_id(session, room_id)
+
+
 @app.post("/api/bot/start")
-async def start_bot():
+async def start_bot(request: Request = None):
     """启动机器人。"""
+    if request is not None and not _local_request_allowed(request):
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "error": "机器人控制仅允许本机同源页面访问"},
+        )
     if app.state.bot_running or app.state.bot_stopping:
         return {"ok": False, "error": "机器人已在运行中"}
 
@@ -1045,14 +1321,20 @@ async def start_bot():
         app.state.output_queue = queue
 
         # 创建机器人实例
-        session = requests.Session()
-        session.headers.update({"User-Agent": bot_engine.UA, "Cookie": bot_engine.COOKIE_RAW})
         input_room_id = int(bot_engine.ROOM_ID)
-        real_room_id = bot_engine.get_real_room_id(session, input_room_id)
+        real_room_id = await asyncio.to_thread(_resolve_real_room_id, input_room_id)
         bot = bot_engine.LiveBot(real_room_id)
         app.state.bot_instance = bot
         app.state.bot_room_id = input_room_id
         app.state.bot_real_room_id = real_room_id
+
+        # 回收可能残留的广播任务
+        previous_broadcast = getattr(app.state, "broadcast_task", None)
+        if previous_broadcast is not None:
+            if not previous_broadcast.done():
+                previous_broadcast.cancel()
+            await asyncio.gather(previous_broadcast, return_exceptions=True)
+            app.state.broadcast_task = None
 
         # 创建后台任务
         task1 = asyncio.create_task(bot_engine.danmaku_loop(bot_engine.ROOM_ID, bot))
@@ -1061,8 +1343,10 @@ async def start_bot():
         app.state.bot_running = True
         app.state.bot_stopping = False
 
-        # 启动广播任务
-        asyncio.create_task(_broadcast_loop())
+        # 启动广播任务并保存引用
+        app.state.broadcast_task = asyncio.create_task(
+            _broadcast_loop(), name="monitor-broadcast-loop"
+        )
 
         return {
             "ok": True,
@@ -1074,6 +1358,7 @@ async def start_bot():
         app.state.bot_running = False
         app.state.bot_stopping = False
         app.state.bot_tasks = []
+        app.state.broadcast_task = None
         app.state.bot_instance = None
         app.state.bot_room_id = None
         app.state.bot_real_room_id = None
@@ -1082,8 +1367,13 @@ async def start_bot():
 
 
 @app.post("/api/bot/stop")
-async def stop_bot():
+async def stop_bot(request: Request = None):
     """停止机器人。"""
+    if request is not None and not _local_request_allowed(request):
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "error": "机器人控制仅允许本机同源页面访问"},
+        )
     if app.state.bot_stopping:
         return {"ok": False, "error": "机器人正在停止"}
     if not app.state.bot_running:
@@ -1091,11 +1381,16 @@ async def stop_bot():
 
     app.state.bot_stopping = True
     cleanup_error = None
+    tasks_to_stop = list(app.state.bot_tasks)
+    broadcast_task = getattr(app.state, "broadcast_task", None)
+    if broadcast_task is not None:
+        tasks_to_stop.append(broadcast_task)
     try:
-        for task in app.state.bot_tasks:
+        for task in tasks_to_stop:
             task.cancel()
         # 等待任务取消完成
-        await asyncio.gather(*app.state.bot_tasks, return_exceptions=True)
+        if tasks_to_stop:
+            await asyncio.gather(*tasks_to_stop, return_exceptions=True)
     except Exception as exc:
         cleanup_error = exc
 
@@ -1113,6 +1408,7 @@ async def stop_bot():
             cleanup_error = exc
 
     app.state.bot_tasks = []
+    app.state.broadcast_task = None
     app.state.bot_instance = None
     app.state.bot_room_id = None
     app.state.bot_real_room_id = None
@@ -1125,12 +1421,15 @@ async def stop_bot():
             cleanup_error = exc
 
     # 通知所有 WebSocket 客户端
-    for client in app.state.ws_clients:
+    for client in list(app.state.ws_clients):
         try:
-            await client.send_json({
-                "type": "status",
-                "data": {"running": False, "room_id": None, "real_room_id": None},
-            })
+            await asyncio.wait_for(
+                client.send_json({
+                    "type": "status",
+                    "data": {"running": False, "room_id": None, "real_room_id": None},
+                }),
+                timeout=MONITOR_WS_SEND_TIMEOUT_SECONDS,
+            )
         except Exception:
             pass
 
@@ -1151,45 +1450,75 @@ async def bot_status():
     }
 
 
+@app.post("/api/monitor/clear")
+async def clear_monitor_events(request: Request):
+    """清空服务端监控事件缓存。"""
+    if not _local_request_allowed(request):
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "error": "监控操作仅允许本机同源页面访问"},
+        )
+    app.state.monitor_recent_events.clear()
+    return {"ok": True}
+
+
 async def _broadcast_loop():
     """从 output_queue 取消息广播到所有 WebSocket 客户端。"""
     queue = app.state.output_queue
-    while app.state.bot_running:
-        try:
-            msg = await asyncio.wait_for(queue.get(), timeout=1.0)
-        except asyncio.TimeoutError:
-            continue
-
-        dead = []
-        for client in app.state.ws_clients:
+    try:
+        while app.state.bot_running:
             try:
-                await client.send_json(msg)
-            except Exception:
-                dead.append(client)
-        for client in dead:
-            if client in app.state.ws_clients:
-                app.state.ws_clients.remove(client)
+                msg = await asyncio.wait_for(queue.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+
+            if isinstance(msg, dict) and msg.get("type") != "status":
+                app.state.monitor_recent_events.append(msg)
+
+            dead = []
+            for client in list(app.state.ws_clients):
+                try:
+                    await asyncio.wait_for(
+                        client.send_json(msg),
+                        timeout=MONITOR_WS_SEND_TIMEOUT_SECONDS,
+                    )
+                except Exception:
+                    dead.append(client)
+            for client in dead:
+                if client in app.state.ws_clients:
+                    app.state.ws_clients.remove(client)
+    except asyncio.CancelledError:
+        return
 
 
 # ======================== WebSocket 监控 ========================
 
 @app.websocket("/ws/monitor")
 async def ws_monitor(ws: WebSocket):
+    if not _local_request_allowed(ws):
+        await ws.close(code=1008)
+        return
     await ws.accept()
-    app.state.ws_clients.append(ws)
 
-    # 发送当前状态
-    await ws.send_json({
-        "type": "status",
-        "data": {
-            "running": app.state.bot_running,
-            "room_id": app.state.bot_room_id,
-            "input_room_id": app.state.bot_room_id,
-            "real_room_id": app.state.bot_real_room_id,
-        }
-    })
+    initial_events = [
+        {
+            "type": "status",
+            "data": {
+                "running": app.state.bot_running,
+                "room_id": app.state.bot_room_id,
+                "input_room_id": app.state.bot_room_id,
+                "real_room_id": app.state.bot_real_room_id,
+            },
+        },
+        *list(app.state.monitor_recent_events)[-MONITOR_REPLAY_EVENT_LIMIT:],
+    ]
 
     try:
+        for event in initial_events:
+            await asyncio.wait_for(
+                ws.send_json(event), timeout=MONITOR_WS_SEND_TIMEOUT_SECONDS
+            )
+        app.state.ws_clients.append(ws)
         while True:
             # 保持连接，等待客户端消息（可用于未来扩展）
             await ws.receive_text()

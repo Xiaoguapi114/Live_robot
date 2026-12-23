@@ -45,7 +45,12 @@ def _ffmpeg_info() -> dict[str, Any]:
 def _cuda_info() -> dict[str, Any]:
     executable = shutil.which("nvidia-smi")
     if not executable:
-        return {"available": False, "device_count": 0}
+        return {
+            "available": False,
+            "device_count": 0,
+            "gpu_name": None,
+            "gpu_memory_mib": None,
+        }
 
     try:
         completed = subprocess.run(
@@ -56,11 +61,57 @@ def _cuda_info() -> dict[str, Any]:
             errors="replace",
             timeout=5,
         )
-        device_count = int(completed.stdout.strip()) if completed.returncode == 0 else 0
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+        first_count_line = (
+            completed.stdout.strip().splitlines()[0].strip()
+            if completed.returncode == 0 and completed.stdout and completed.stdout.strip()
+            else ""
+        )
+        device_count = int(first_count_line) if first_count_line else 0
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
         device_count = 0
 
-    return {"available": device_count > 0, "device_count": device_count}
+    gpu_name: str | None = None
+    gpu_memory_mib: int | None = None
+    if device_count > 0:
+        try:
+            detail = subprocess.run(
+                [
+                    executable,
+                    "--query-gpu=name,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                check=False,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+            if detail.returncode == 0 and detail.stdout:
+                first_line = next(
+                    (line.strip() for line in detail.stdout.splitlines() if line.strip()),
+                    "",
+                )
+                if first_line:
+                    if "," in first_line:
+                        name_part, mem_part = first_line.rsplit(",", 1)
+                    else:
+                        name_part, mem_part = first_line, ""
+                    gpu_name = name_part.strip() or None
+                    mem_text = mem_part.strip()
+                    if mem_text:
+                        try:
+                            gpu_memory_mib = int(float(mem_text))
+                        except ValueError:
+                            gpu_memory_mib = None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+
+    return {
+        "available": device_count > 0,
+        "device_count": device_count,
+        "gpu_name": gpu_name,
+        "gpu_memory_mib": gpu_memory_mib,
+    }
 
 
 def _run_model_self_check(model_name: str) -> bool:

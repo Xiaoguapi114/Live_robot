@@ -58,6 +58,8 @@ class Harness:
         *,
         enabled=True,
         trigger_names=("皮皮酱",),
+        trigger_aliases=(),
+        fuzzy_match=False,
         bot_running=True,
         bot_real_room_id=ROOM_ID,
         submit_result="queued",
@@ -68,6 +70,8 @@ class Harness:
             trigger_names=trigger_names,
             bot_running=bot_running,
             bot_real_room_id=bot_real_room_id,
+            trigger_aliases=trigger_aliases,
+            fuzzy_match=fuzzy_match,
         )
         self.submit_result = submit_result
         self.requests = []
@@ -575,3 +579,75 @@ async def test_dedupe_window_is_bounded_and_evicts_oldest_disabled_ids(
         assert len(harness.coordinator._seen_transcript_ids) == 3
     finally:
         await harness.coordinator.close()
+
+
+@pytest.mark.parametrize(
+    ("trigger_aliases", "spoken"),
+    [
+        (("小皮", "皮老板"), "喂 小 皮 帮我看看"),
+        (("PPChan",), "hey ppchan hello"),
+    ],
+)
+async def test_trigger_aliases_match_without_fuzzy_match(trigger_aliases, spoken):
+    harness = Harness(
+        trigger_names=("皮皮酱",),
+        trigger_aliases=trigger_aliases,
+        fuzzy_match=False,
+    )
+    await harness.start_asr()
+
+    await harness.coordinator.handle_asr_event(transcript(1, spoken))
+
+    assert [stage for stage, _ in harness.events] == ["detected"]
+    await harness.coordinator.close()
+
+
+@pytest.mark.parametrize(
+    ("trigger_names", "trigger_aliases", "spoken"),
+    [
+        (("皮皮酱",), (), "皮皮讲在吗"),
+        (("皮皮酱",), (), "请问皮皮江今天播什么"),
+        (("皮皮酱",), (), "皮皮将你好"),
+        (("皮皮酱",), (), "屁屁酱快看弹幕"),
+        (("皮皮酱",), (), "皮皮降回答一下"),
+        (("小爱",), (), "晓艾帮我查一下"),
+        (("小助手",), ("小皮酱",), "小屁讲在吗"),
+    ],
+)
+async def test_fuzzy_match_triggers_on_chinese_homophones_and_near_homophones(
+    trigger_names, trigger_aliases, spoken
+):
+    harness = Harness(
+        trigger_names=trigger_names,
+        trigger_aliases=trigger_aliases,
+        fuzzy_match=True,
+    )
+    await harness.start_asr()
+
+    await harness.coordinator.handle_asr_event(transcript(1, spoken))
+
+    assert [stage for stage, _ in harness.events] == ["detected"]
+    await harness.coordinator.close()
+
+
+@pytest.mark.parametrize(
+    ("trigger_names", "spoken"),
+    [
+        (("酱",), "今天来讲个故事"),
+        (("皮皮酱",), "今天晚上吃皮皮虾真香"),
+        (("皮皮酱",), "来一碗皮蛋瘦肉粥"),
+        (("小爱",), "小红去公园玩了"),
+        (("皮皮酱",), "普通直播内容没有任何点名"),
+    ],
+)
+async def test_fuzzy_match_avoids_single_char_and_unrelated_false_triggers(
+    trigger_names, spoken
+):
+    harness = Harness(trigger_names=trigger_names, fuzzy_match=True)
+    await harness.start_asr()
+
+    await harness.coordinator.handle_asr_event(transcript(1, spoken))
+
+    assert harness.events == []
+    assert harness.requests == []
+    await harness.coordinator.close()

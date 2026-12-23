@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import inspect
 import queue
 import subprocess
 import sys
@@ -14,8 +15,16 @@ from typing import Callable
 import numpy
 
 from .options import (
+    DEFAULT_VAD_SILENCE_MS,
     AsrOptionError,
+    normalize_asr_audio_enhance,
+    normalize_asr_compute_type,
+    normalize_asr_context_carry,
+    normalize_asr_hotwords,
     normalize_asr_language,
+    normalize_asr_model,
+    normalize_asr_segmentation_mode,
+    normalize_asr_vad_silence_ms,
     normalize_initial_prompt,
     whisper_language,
 )
@@ -27,18 +36,51 @@ from .transcript import (
     WINDOW_SECONDS,
     PcmWindowAssembler,
     TranscriptAccumulator,
+    VadSpeechSegmenter,
+    filter_hallucination_text,
 )
 
 
 PCM_READ_BYTES = 32_768
 INFERENCE_QUEUE_CAPACITY = 2
+VAD_INFERENCE_QUEUE_CAPACITY = 4
 BACKPRESSURE_WARNING_SECONDS = 30.0
 RETRY_DELAYS = (1, 2, 4, 8, 15, 30)
 PROCESS_WAIT_SECONDS = 2.0
 MIN_AUDIO_RMS = 0.003
 MAX_NO_SPEECH_PROBABILITY = 0.6
 MIN_AVERAGE_LOG_PROBABILITY = -1.0
+MAX_COMPRESSION_RATIO = 2.4
+HIGH_CONFIDENCE_MIN_AVG_LOGPROB = -0.7
+HIGH_CONFIDENCE_MAX_NO_SPEECH = 0.35
+HIGH_CONFIDENCE_MAX_COMPRESSION = 2.0
+CONTEXT_CARRY_MAX_CHARS = 80
+AUDIO_ENHANCE_FILTER = "highpass=f=80,lowpass=f=7600,dynaudnorm=f=150:g=15:p=0.9"
+ZH_SIMPLIFIED_PROMPT = "以下是普通话简体中文直播语音。"
+_TRADITIONAL_HINT_MARKERS = (
+    "繁体",
+    "繁體",
+    "正体",
+    "正體",
+    "传统中文",
+    "傳統中文",
+    "國語",
+    "臺灣",
+    "台灣",
+    "粵語",
+)
 _BROWSER_USER_AGENT = "Mozilla/5.0"
+_OPTION_ERROR_MESSAGES = {
+    "invalid_language": "识别语言无效",
+    "invalid_initial_prompt": "识别提示词无效",
+    "invalid_model": "识别模型无效",
+    "invalid_compute_type": "计算精度无效",
+    "invalid_segmentation_mode": "分段模式无效",
+    "invalid_audio_enhance": "音频增强选项无效",
+    "invalid_hotwords": "热词配置无效",
+    "invalid_vad_silence_ms": "静音切分时长无效",
+    "invalid_context_carry": "上下文连贯选项无效",
+}
 _CUDA_UNAVAILABLE_MARKERS = (
     "cublas64_",
     "cudnn64_",
@@ -61,11 +103,21 @@ class WorkerSettings:
     language: str = "zh"
     initial_prompt: str = ""
     beam_size: int = 5
+    segmentation_mode: str = "fixed"
+    audio_enhance: bool = False
+    hotwords: str = ""
+    vad_silence_ms: int = DEFAULT_VAD_SILENCE_MS
+    context_carry: bool = False
 
 
-def build_ffmpeg_args(executable: str, stream_url: str, referer: str) -> list[str]:
+def build_ffmpeg_args(
+    executable: str,
+    stream_url: str,
+    referer: str,
+    audio_enhance: bool = False,
+) -> list[str]:
     """Build a shell-free FFmpeg command that emits 16 kHz mono PCM."""
-    return [
+    args = [
         executable,
         "-hide_banner",
         "-loglevel",
@@ -88,17 +140,24 @@ def build_ffmpeg_args(executable: str, stream_url: str, referer: str) -> list[st
         f"Referer: {referer}\r\n",
         "-i",
         stream_url,
-        "-vn",
-        "-f",
-        "s16le",
-        "-acodec",
-        "pcm_s16le",
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
-        "pipe:1",
     ]
+    if audio_enhance:
+        args.extend(["-af", AUDIO_ENHANCE_FILTER])
+    args.extend(
+        [
+            "-vn",
+            "-f",
+            "s16le",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "pipe:1",
+        ]
+    )
+    return args
 
 
 def put_latest(pending: queue.Queue, item: object) -> bool:
@@ -122,16 +181,33 @@ def redact_ffmpeg_diagnostic(value: bytes | str) -> str:
     return redact_sensitive(text.rstrip("\r\n"))
 
 
-def default_model_factory():
+def default_model_factory(settings: WorkerSettings | None = None):
     """Load faster-whisper lazily so importing the worker has no model side effects."""
     from faster_whisper import WhisperModel
 
-    settings = WorkerSettings()
-    return WhisperModel(
-        settings.model,
-        device=settings.device,
-        compute_type=settings.compute_type,
-    )
+    resolved = settings if settings is not None else WorkerSettings()
+    try:
+        return WhisperModel(
+            resolved.model,
+            device=resolved.device,
+            compute_type=resolved.compute_type,
+        )
+    except Exception as error:
+        if (
+            resolved.device == "cuda"
+            and resolved.compute_type != "int8_float16"
+            and _model_load_failure(error)[0] != "cuda_unavailable"
+        ):
+            _diagnose_exception(
+                f"model load failed with {resolved.compute_type}, retrying int8_float16",
+                error,
+            )
+            return WhisperModel(
+                resolved.model,
+                device=resolved.device,
+                compute_type="int8_float16",
+            )
+        raise
 
 
 def default_ffmpeg_factory(args: list[str]):
@@ -143,6 +219,54 @@ def default_ffmpeg_factory(args: list[str]):
         stderr=subprocess.PIPE,
         bufsize=0,
     )
+
+
+def _invoke_model_factory(model_factory: Callable, settings: WorkerSettings):
+    try:
+        signature = inspect.signature(model_factory)
+    except (TypeError, ValueError):
+        return model_factory(settings)
+    accepts_positional = any(
+        parameter.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        )
+        for parameter in signature.parameters.values()
+    )
+    return model_factory(settings) if accepts_positional else model_factory()
+
+
+def _create_segmenter(settings: WorkerSettings):
+    if settings.segmentation_mode == "vad":
+        return VadSpeechSegmenter(vad_silence_ms=settings.vad_silence_ms)
+    return PcmWindowAssembler()
+
+
+def _requests_traditional_chinese(prompt: str) -> bool:
+    return any(marker in prompt for marker in _TRADITIONAL_HINT_MARKERS)
+
+
+def _build_effective_prompt(
+    settings: WorkerSettings, accumulator: TranscriptAccumulator
+) -> str | None:
+    parts: list[str] = []
+    if settings.language == "zh" and not _requests_traditional_chinese(
+        settings.initial_prompt
+    ):
+        if ZH_SIMPLIFIED_PROMPT not in settings.initial_prompt:
+            parts.append(ZH_SIMPLIFIED_PROMPT)
+    if settings.initial_prompt:
+        parts.append(settings.initial_prompt)
+    if settings.context_carry:
+        recent = accumulator.recent_context(
+            max_chars=CONTEXT_CARRY_MAX_CHARS, max_items=1
+        )
+        if recent:
+            parts.append(recent)
+    combined = " ".join(part.strip() for part in parts if part.strip()).strip()
+    return combined or None
 
 
 def run_session(
@@ -170,15 +294,30 @@ def run_session(
     try:
         try:
             settings = WorkerSettings(
+                model=normalize_asr_model(start_data.get("model", "turbo")),
+                compute_type=normalize_asr_compute_type(
+                    start_data.get("compute_type", "float16")
+                ),
                 language=normalize_asr_language(start_data.get("language", "zh")),
-                initial_prompt=normalize_initial_prompt(start_data.get("initial_prompt", "")),
+                initial_prompt=normalize_initial_prompt(
+                    start_data.get("initial_prompt", "")
+                ),
+                segmentation_mode=normalize_asr_segmentation_mode(
+                    start_data.get("segmentation_mode", "fixed")
+                ),
+                audio_enhance=normalize_asr_audio_enhance(
+                    start_data.get("audio_enhance", False)
+                ),
+                hotwords=normalize_asr_hotwords(start_data.get("hotwords", "")),
+                vad_silence_ms=normalize_asr_vad_silence_ms(
+                    start_data.get("vad_silence_ms", DEFAULT_VAD_SILENCE_MS)
+                ),
+                context_carry=normalize_asr_context_carry(
+                    start_data.get("context_carry", False)
+                ),
             )
         except AsrOptionError as error:
-            message = (
-                "识别语言无效"
-                if error.code == "invalid_language"
-                else "识别提示词无效"
-            )
+            message = _OPTION_ERROR_MESSAGES.get(error.code, "语音识别参数无效")
             _emit_error(emit, error.code, message, False)
             stopped_reason = error.code
             return
@@ -192,11 +331,11 @@ def run_session(
         if not isinstance(cookie, str):
             cookie = ""
 
-        _emit_status(emit, "loading_model", "正在加载语音模型")
+        _emit_status(emit, "loading_model", "正在加载语音模型", model=settings.model)
         if consume_control_error() or stop_event.is_set():
             return
         try:
-            model = model_factory()
+            model = _invoke_model_factory(model_factory, settings)
         except Exception as error:
             _diagnose_exception("model load failed", error)
             code, message = _model_load_failure(error)
@@ -208,7 +347,7 @@ def run_session(
         if stop_event.is_set():
             return
 
-        _emit_status(emit, "connecting", "正在连接直播流")
+        _emit_status(emit, "connecting", "正在连接直播流", model=settings.model)
         accumulator = TranscriptAccumulator()
         retry_index = 0
         reconnecting = False
@@ -243,6 +382,7 @@ def run_session(
                 "ffmpeg",
                 stream.stream_url,
                 f"https://live.bilibili.com/{room_id}",
+                audio_enhance=settings.audio_enhance,
             )
             try:
                 process = ffmpeg_factory(args)
@@ -262,11 +402,16 @@ def run_session(
                     break
                 continue
 
-            inference_queue: queue.Queue = queue.Queue(maxsize=INFERENCE_QUEUE_CAPACITY)
+            queue_capacity = (
+                VAD_INFERENCE_QUEUE_CAPACITY
+                if settings.segmentation_mode == "vad"
+                else INFERENCE_QUEUE_CAPACITY
+            )
+            inference_queue: queue.Queue = queue.Queue(maxsize=queue_capacity)
             first_audio = threading.Event()
             stream_eof = threading.Event()
             backpressure = threading.Event()
-            assembler = PcmWindowAssembler()
+            assembler = _create_segmenter(settings)
             capture_state = {"pcm_bytes": 0}
             timeline_offset_ms = session_pcm_samples * 1000 // PCM_SAMPLE_RATE
             reader_thread = threading.Thread(
@@ -305,6 +450,7 @@ def run_session(
                             "running",
                             "正在监听直播语音",
                             real_room_id=stream.real_room_id,
+                            model=settings.model,
                         )
                         running_emitted = True
                         reconnecting = False
@@ -330,7 +476,7 @@ def run_session(
                             last_backpressure_warning = now
 
                     try:
-                        start_ms, pcm = inference_queue.get(timeout=0.05)
+                        start_ms, end_ms, pcm = inference_queue.get(timeout=0.05)
                     except queue.Empty:
                         if stream_eof.is_set():
                             break
@@ -342,6 +488,7 @@ def run_session(
                             "running",
                             "正在监听直播语音",
                             real_room_id=stream.real_room_id,
+                            model=settings.model,
                         )
                         running_emitted = True
                         reconnecting = False
@@ -354,6 +501,7 @@ def run_session(
                         room_id,
                         accumulator,
                         emit,
+                        end_ms=end_ms,
                     ):
                         stopped_reason = "model_inference_failed"
                         stop_event.set()
@@ -371,7 +519,7 @@ def run_session(
                 break
 
             _emit_error(emit, "stream_disconnected", "直播流中断，正在重连", True)
-            _emit_status(emit, "reconnecting", "直播流中断，正在重连")
+            _emit_status(emit, "reconnecting", "直播流中断，正在重连", model=settings.model)
             reconnecting = True
             interrupted, retry_index = _retry_wait(stop_event, retry_index)
             if interrupted:
@@ -388,7 +536,7 @@ def run_session(
 def _read_pcm(
     process,
     stop_event: threading.Event,
-    assembler: PcmWindowAssembler,
+    assembler: PcmWindowAssembler | VadSpeechSegmenter,
     inference_queue: queue.Queue,
     first_audio: threading.Event,
     stream_eof: threading.Event,
@@ -397,18 +545,47 @@ def _read_pcm(
     capture_state: dict[str, int],
 ) -> None:
     stdout = getattr(process, "stdout", None)
+    window_ms = int(WINDOW_SECONDS * 1000)
+    is_vad = isinstance(assembler, VadSpeechSegmenter)
     try:
         if stdout is None:
             return
         while not stop_event.is_set():
             chunk = stdout.read(PCM_READ_BYTES)
             if not chunk:
+                if is_vad and not stop_event.is_set():
+                    for start_ms, end_ms, pcm in assembler.flush():
+                        if put_latest(
+                            inference_queue,
+                            (
+                                timeline_offset_ms + start_ms,
+                                timeline_offset_ms + end_ms,
+                                pcm,
+                            ),
+                        ):
+                            backpressure.set()
                 return
             capture_state["pcm_bytes"] += len(chunk)
             first_audio.set()
-            for start_ms, window in assembler.feed(chunk):
-                if put_latest(inference_queue, (timeline_offset_ms + start_ms, window)):
-                    backpressure.set()
+            if is_vad:
+                for start_ms, end_ms, pcm in assembler.feed(chunk):
+                    if put_latest(
+                        inference_queue,
+                        (
+                            timeline_offset_ms + start_ms,
+                            timeline_offset_ms + end_ms,
+                            pcm,
+                        ),
+                    ):
+                        backpressure.set()
+            else:
+                for start_ms, window in assembler.feed(chunk):
+                    abs_start = timeline_offset_ms + start_ms
+                    if put_latest(
+                        inference_queue,
+                        (abs_start, abs_start + window_ms, window),
+                    ):
+                        backpressure.set()
     except (OSError, ValueError):
         return
     finally:
@@ -439,6 +616,7 @@ def _transcribe_window(
     room_id: int,
     accumulator: TranscriptAccumulator,
     emit: Callable[[dict], None],
+    end_ms: int | None = None,
 ) -> bool:
     pcm_float32 = numpy.frombuffer(pcm, dtype="<i2").astype(numpy.float32)
     pcm_float32 /= 32768.0
@@ -447,37 +625,69 @@ def _transcribe_window(
         or float(numpy.sqrt(numpy.mean(numpy.square(pcm_float32)))) < MIN_AUDIO_RMS
     ):
         return True
+
+    effective_prompt = _build_effective_prompt(settings, accumulator)
+    transcribe_kwargs: dict[str, object] = {
+        "language": whisper_language(settings.language),
+        "beam_size": settings.beam_size,
+        "vad_filter": settings.segmentation_mode != "vad",
+        "condition_on_previous_text": False,
+        "word_timestamps": False,
+        "initial_prompt": effective_prompt,
+        "compression_ratio_threshold": 2.2,
+        "repetition_penalty": 1.08,
+        "no_repeat_ngram_size": 3,
+    }
+    if settings.segmentation_mode != "vad":
+        transcribe_kwargs["vad_parameters"] = {"min_silence_duration_ms": 300}
+    if settings.hotwords:
+        transcribe_kwargs["hotwords"] = settings.hotwords
+
     try:
-        segments, _ = model.transcribe(
-            pcm_float32,
-            language=whisper_language(settings.language),
-            beam_size=settings.beam_size,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 300},
-            condition_on_previous_text=False,
-            word_timestamps=False,
-            initial_prompt=settings.initial_prompt or None,
-        )
+        segments, _ = model.transcribe(pcm_float32, **transcribe_kwargs)
         reliable_text = []
+        high_confidence = True
         for segment in segments:
             average_log_probability = float(getattr(segment, "avg_logprob", 0.0))
             no_speech_probability = float(getattr(segment, "no_speech_prob", 0.0))
+            compression_ratio = float(getattr(segment, "compression_ratio", 1.0))
             if (
                 not numpy.isfinite(average_log_probability)
                 or not numpy.isfinite(no_speech_probability)
+                or not numpy.isfinite(compression_ratio)
                 or average_log_probability < MIN_AVERAGE_LOG_PROBABILITY
                 or no_speech_probability > MAX_NO_SPEECH_PROBABILITY
+                or compression_ratio > MAX_COMPRESSION_RATIO
             ):
                 continue
+            if (
+                average_log_probability < HIGH_CONFIDENCE_MIN_AVG_LOGPROB
+                or no_speech_probability > HIGH_CONFIDENCE_MAX_NO_SPEECH
+                or compression_ratio > HIGH_CONFIDENCE_MAX_COMPRESSION
+            ):
+                high_confidence = False
             reliable_text.append(str(getattr(segment, "text", "")))
-        text = "".join(reliable_text)
+        text = filter_hallucination_text("".join(reliable_text))
     except Exception as error:
         _diagnose_exception("model inference failed", error)
         _emit_error(emit, "model_inference_failed", "语音识别失败", False)
         return False
 
-    end_ms = start_ms + int(WINDOW_SECONDS * 1000)
-    item = accumulator.consume(text, start_ms, end_ms, _utc_now())
+    if not text:
+        return True
+
+    if end_ms is None:
+        if settings.segmentation_mode == "vad":
+            duration_ms = max(
+                1, len(pcm) * 1000 // (PCM_SAMPLE_RATE * PCM_SAMPLE_WIDTH)
+            )
+            end_ms = start_ms + duration_ms
+        else:
+            end_ms = start_ms + int(WINDOW_SECONDS * 1000)
+
+    item = accumulator.consume(
+        text, start_ms, end_ms, _utc_now(), high_confidence=high_confidence
+    )
     if item is not None:
         emit(make_message("transcript", {**item, "room_id": room_id}))
     return True

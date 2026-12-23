@@ -1322,3 +1322,159 @@ def test_api_fixtures_restore_shared_app_state_and_output_queue():
     for name, original in _INITIAL_APP_STATE.items():
         assert getattr(app_module.app.state, name) is original
     assert app_module.bot_engine._output_queue is _INITIAL_BOT_OUTPUT_QUEUE
+
+
+def test_asr_start_forwards_extended_options_when_manager_supports_them(
+    client, monkeypatch, fake_asr_manager
+):
+    captured = {}
+
+    class ExtendedFakeAsrManager(FakeAsrManager):
+        async def start(
+            self,
+            room_id,
+            cookie="",
+            language="zh",
+            initial_prompt="",
+            *,
+            model="turbo",
+            compute_type="float16",
+            segmentation_mode="vad",
+            audio_enhance=True,
+            hotwords="",
+            vad_silence_ms=600,
+            context_carry=True,
+        ):
+            captured.update(
+                {
+                    "room_id": room_id,
+                    "cookie": cookie,
+                    "language": language,
+                    "initial_prompt": initial_prompt,
+                    "model": model,
+                    "compute_type": compute_type,
+                    "segmentation_mode": segmentation_mode,
+                    "audio_enhance": audio_enhance,
+                    "hotwords": hotwords,
+                    "vad_silence_ms": vad_silence_ms,
+                    "context_carry": context_carry,
+                }
+            )
+            return await super().start(room_id, cookie, language, initial_prompt)
+
+    extended = ExtendedFakeAsrManager(lambda event: app_module._handle_asr_event(event))
+    monkeypatch.setattr(app_module.app.state, "asr_manager", extended)
+    monkeypatch.setattr(
+        app_module.bot_engine,
+        "get_config_dict",
+        lambda: {
+            "room_id": 654321,
+            "cookie_raw": "configured-cookie",
+            "asr_model": "medium",
+            "asr_compute_type": "int8_float16",
+            "asr_segmentation_mode": "fixed",
+            "asr_audio_enhance": False,
+            "asr_hotwords": "原神 纳西妲",
+            "asr_vad_silence_ms": 800,
+            "asr_context_carry": False,
+            "bot_mention_names": ["皮皮酱", "皮皮酱1丶"],
+            "voice_trigger_aliases": "皮酱",
+        },
+    )
+
+    response = client.post("/api/asr/start", json={"room_id": 123456})
+
+    assert response.status_code == 200
+    assert captured == {
+        "room_id": 123456,
+        "cookie": "configured-cookie",
+        "language": "zh",
+        "initial_prompt": "",
+        "model": "medium",
+        "compute_type": "int8_float16",
+        "segmentation_mode": "fixed",
+        "audio_enhance": False,
+        "hotwords": "原神 纳西妲 皮皮酱 皮皮酱1丶 皮酱",
+        "vad_silence_ms": 800,
+        "context_carry": False,
+    }
+
+    assert client.post("/api/asr/stop").status_code == 200
+    captured.clear()
+    response_explicit_empty = client.post(
+        "/api/asr/start", json={"room_id": 123456, "hotwords": ""}
+    )
+    assert response_explicit_empty.status_code == 200
+    assert captured["hotwords"] == "皮皮酱 皮皮酱1丶 皮酱"
+
+    assert client.post("/api/asr/stop").status_code == 200
+    captured.clear()
+    response_explicit_custom = client.post(
+        "/api/asr/start", json={"room_id": 123456, "hotwords": "星穹铁道,流萤"}
+    )
+    assert response_explicit_custom.status_code == 200
+    assert captured["hotwords"] == "星穹铁道 流萤 皮皮酱 皮皮酱1丶 皮酱"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_error"),
+    [
+        ({"room_id": 123456, "model": "nonexistent"}, "invalid_model"),
+        ({"room_id": 123456, "compute_type": "fp32"}, "invalid_compute_type"),
+        ({"room_id": 123456, "segmentation_mode": "unknown"}, "invalid_segmentation_mode"),
+        ({"room_id": 123456, "audio_enhance": "yes"}, "invalid_audio_enhance"),
+        ({"room_id": 123456, "vad_silence_ms": 50}, "invalid_vad_silence_ms"),
+        ({"room_id": 123456, "context_carry": 1}, "invalid_context_carry"),
+        ({"room_id": 123456, "hotwords": 123}, "invalid_hotwords"),
+    ],
+)
+def test_asr_start_rejects_invalid_extended_options(
+    client, fake_asr_manager, payload, expected_error
+):
+    response = client.post("/api/asr/start", json=payload)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == expected_error
+    assert fake_asr_manager.started_with is None
+
+
+def test_asr_diagnostics_returns_sanitized_runtime_info_and_blocks_foreign_origin(
+    client, monkeypatch
+):
+    monkeypatch.setattr(
+        app_module,
+        "_collect_asr_runtime_diagnostics",
+        lambda: {
+            "ok": True,
+            "python": {"version": "3.11.15", "supported": True},
+            "ffmpeg": {
+                "available": True,
+                "version": "ffmpeg 7.1.1 https://internal.example/secret",
+            },
+            "faster_whisper": {"available": True, "version": "1.2.1"},
+            "ctranslate2": {"available": True, "version": "4.8.1"},
+            "cuda": {
+                "available": True,
+                "device_count": 1,
+                "gpu_name": "NVIDIA GeForce RTX 4060",
+                "gpu_memory_mib": 8188,
+            },
+            "model": "turbo",
+            "errors": [],
+        },
+    )
+
+    forbidden = client.get(
+        "/api/asr/diagnostics",
+        headers={"Origin": "https://foreign.example"},
+    )
+    assert forbidden.status_code == 403
+    assert forbidden.json()["error"] == "origin_forbidden"
+
+    response = client.get("/api/asr/diagnostics")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["cuda"]["gpu_name"] == "NVIDIA GeForce RTX 4060"
+    assert body["cuda"]["gpu_memory_mib"] == 8188
+    assert "https://internal.example" not in response.text

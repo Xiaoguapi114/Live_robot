@@ -50,7 +50,16 @@ class _LocalBrowserSession:
 
 @contextmanager
 def _local_browser_session(playwright, *, viewport=None):
-    browser = playwright.chromium.launch()
+    launch_errors = []
+    browser = None
+    for launch_kwargs in ({}, {"channel": "chrome"}, {"channel": "msedge"}):
+        try:
+            browser = playwright.chromium.launch(**launch_kwargs)
+            break
+        except Exception as exc:
+            launch_errors.append(exc)
+    if browser is None:
+        raise launch_errors[0]
     context_options = {} if viewport is None else {"viewport": viewport}
     context = browser.new_context(**context_options)
     blocked_external_urls = []
@@ -284,6 +293,24 @@ def fake_asr_manager(monkeypatch):
     monkeypatch.setattr(app_module.bot_engine, "VOICE_REPLY_MIN_GAP_SEC", 15)
     monkeypatch.setattr(app_module.bot_engine, "get_config_dict", lambda: dict(config))
     monkeypatch.setattr(app_module, "ANIME_REMOTE_PROVIDERS", ())
+    if hasattr(app_module, "_collect_asr_runtime_diagnostics"):
+        monkeypatch.setattr(
+            app_module,
+            "_collect_asr_runtime_diagnostics",
+            lambda: {
+                "ok": True,
+                "cuda": {
+                    "available": True,
+                    "device_count": 1,
+                    "gpu_name": "Mock RTX 4060",
+                    "gpu_memory_mib": 8192,
+                },
+                "ffmpeg": {"available": True, "version": "ffmpeg test"},
+                "faster_whisper": {"available": True, "version": "1.1.0"},
+                "ctranslate2": {"available": True, "version": "4.5.0"},
+                "errors": [],
+            },
+        )
 
     def save_config(value):
         config.clear()
@@ -371,8 +398,8 @@ def test_index_exposes_independent_asr_controls(client):
     assert soup.select_one("#subtitle-container").get("aria-live") == "polite"
     stylesheet = soup.select_one('link[href^="/static/css/style.css?"]')["href"]
     script = soup.select_one('script[src^="/static/js/app.js?"]')["src"]
-    assert stylesheet.endswith("?v=20260809-ui-footer")
-    assert script.endswith("?v=20260831-monitor-reconnect")
+    assert stylesheet.endswith("?v=20261222-plain-options")
+    assert script.endswith("?v=20261222-plain-options")
 
 
 def test_basic_settings_expose_voice_dialogue_defaults(client):
@@ -1041,3 +1068,261 @@ def test_local_browser_session_closes_after_page_exception(live_server):
         assert session is not None
         assert session.context.pages == []
         assert session.browser.is_connected() is False
+
+
+
+def test_custom_select_syncs_disabled_state_during_asr_lifecycle(live_server):
+    base_url, fake = live_server
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.get_by_role("button", name="语音字幕").click()
+
+        wrapper = page.locator("#asr-language + .custom-select")
+        trigger = wrapper.locator(".custom-select-trigger")
+        expect(trigger).to_be_enabled()
+        assert "disabled" not in (wrapper.get_attribute("class") or "")
+
+        page.locator("#asr-room").fill("123456")
+        with page.expect_response("**/api/asr/start", timeout=5000) as start_resp:
+            page.get_by_role("button", name="启动监听").click()
+        assert start_resp.value.ok
+        expect(page.locator("#asr-status")).to_have_text("启动中...")
+        expect(trigger).to_be_disabled()
+        assert "disabled" in (wrapper.get_attribute("class") or "")
+
+        trigger.click(force=True)
+        assert "open" not in (wrapper.get_attribute("class") or "")
+
+        fake.set_state_on_server("running")
+        expect(page.locator("#asr-status")).to_have_text(re.compile("监听中"))
+        page.get_by_role("button", name="停止监听").click()
+        expect(page.locator("#asr-status")).to_have_text("停止中...")
+        fake.complete_stop_on_server()
+        expect(page.locator("#asr-status")).to_have_text("未启动")
+        expect(trigger).to_be_enabled()
+        assert "disabled" not in (wrapper.get_attribute("class") or "")
+
+        trigger.click()
+        assert "open" in (wrapper.get_attribute("class") or "")
+
+
+def test_config_dirty_state_prevents_overwrite_and_coerces_integer_fields(live_server):
+    base_url, fake = live_server
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.wait_for_function("() => configLoaded === true")
+
+        page.get_by_role("button", name="基本配置").click()
+        aliases = page.locator("#cfg-voice_trigger_aliases")
+        fuzzy = page.locator("#cfg-voice_fuzzy_match")
+        dirty_hint = page.locator("#page-basic [data-dirty-hint]")
+        expect(dirty_hint).to_be_hidden()
+
+        aliases.fill("皮皮将,屁屁酱")
+        fuzzy.check()
+        expect(dirty_hint).to_be_visible()
+
+        page.get_by_role("button", name="高级配置").click()
+        page.locator("#cfg-use_latest_n_danmaku").fill("12")
+        page.locator("#cfg-max_chat_memory_lines_for_prompt").fill("45")
+
+        # Switching away and back must not silently overwrite unsaved edits
+        page.get_by_role("button", name="弹幕监控").click()
+        page.get_by_role("button", name="基本配置").click()
+        expect(aliases).to_have_value("皮皮将,屁屁酱")
+        expect(fuzzy).to_be_checked()
+        expect(dirty_hint).to_be_visible()
+
+        page.locator("#page-basic").get_by_role("button", name="保存配置").click()
+        page.wait_for_function(
+            "() => document.querySelector('#toast-container')?.textContent.includes('配置已保存')"
+        )
+        expect(dirty_hint).to_be_hidden()
+        assert fake.config["voice_trigger_aliases"] == "皮皮将,屁屁酱"
+        assert fake.config["voice_fuzzy_match"] is True
+        assert fake.config["use_latest_n_danmaku"] == 12
+        assert type(fake.config["use_latest_n_danmaku"]) is int
+        assert fake.config["max_chat_memory_lines_for_prompt"] == 45
+        assert type(fake.config["max_chat_memory_lines_for_prompt"]) is int
+
+        # Explicit reload discards local edits
+        aliases.fill("未保存临时值")
+        expect(dirty_hint).to_be_visible()
+        page.locator("#page-basic").get_by_role("button", name="加载配置").click()
+        expect(aliases).to_have_value("皮皮将,屁屁酱")
+        expect(dirty_hint).to_be_hidden()
+
+
+def test_monitor_filters_clear_split_asr_and_smart_scroll(live_server):
+    base_url, fake = live_server
+    with sync_playwright() as playwright, _local_browser_session(
+        playwright, viewport={"width": 1440, "height": 860}
+    ) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.evaluate(
+            """
+            async () => {
+              const response = await fetch('/api/asr/start', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ room_id: 456 }),
+              });
+              if (!response.ok) throw new Error(`ASR start failed: ${response.status}`);
+            }
+            """
+        )
+        page.get_by_role("button", name="弹幕监控").click()
+        page.wait_for_function("wsMonitor && wsMonitor.readyState === WebSocket.OPEN")
+
+        fake.publish_monitor_messages_to_server(
+            [
+                {"type": "danmaku", "data": {"kind": "normal", "user": "观众A", "text": "普通弹幕"}},
+                {"type": "danmaku", "data": {"kind": "mention", "user": "观众B", "text": "皮皮酱你好"}},
+                {"type": "danmaku", "data": {"kind": "bot_reply", "user": "皮皮酱", "text": "在呢"}},
+                {"type": "danmaku", "data": {"kind": "ignored", "user": "刷屏", "text": "被忽略弹幕"}},
+                {"type": "voice_dialogue", "data": {"stage": "detected", "message": "主播点名"}},
+                {"type": "system", "data": {"msg": "系统通知消息", "level": "info"}},
+            ]
+        )
+        expect(page.locator("#log-container .log-line")).to_have_count(6)
+
+        page.locator('#monitor-filter-group [data-filter="highlight"]').click()
+        expect(page.locator("#log-container .log-line.mention")).to_be_visible()
+        expect(page.locator("#log-container .log-line.bot")).to_be_visible()
+        expect(page.locator("#log-container .log-line.user")).to_be_hidden()
+
+        page.locator('#monitor-filter-group [data-filter="voice"]').click()
+        expect(page.locator("#log-container .log-line.voice")).to_be_visible()
+        expect(page.locator("#log-container .log-line.mention")).to_be_hidden()
+
+        page.locator('#monitor-filter-group [data-filter="system"]').click()
+        expect(page.locator("#log-container .log-line.info")).to_be_visible()
+        expect(page.locator("#log-container .log-line.voice")).to_be_hidden()
+
+        page.locator('#monitor-filter-group [data-filter="all"]').click()
+        page.locator("#btn-hide-ignored").click()
+        expect(page.locator("#log-container .log-line.muted")).to_be_hidden()
+        expect(page.locator("#log-container .log-line.user")).to_be_visible()
+
+        # Smart scroll: scrolling up pauses auto-stick and reveals floating button
+        fake.publish_monitor_messages_to_server(
+            [
+                {"type": "danmaku", "data": {"kind": "normal", "user": "观众", "text": f"fill-{idx}"}}
+                for idx in range(55)
+            ]
+        )
+        page.evaluate("document.getElementById('log-container').scrollTop = 0")
+        fake.publish_monitor_messages_to_server(
+            [{"type": "danmaku", "data": {"kind": "normal", "user": "观众", "text": "最新暂停滚底测试"}}]
+        )
+        expect(page.locator("#btn-log-scroll-bottom")).to_have_class(re.compile("visible"))
+        assert page.evaluate("document.getElementById('log-container').scrollTop") == 0
+
+        page.locator("#btn-log-scroll-bottom").click()
+        expect(page.locator("#btn-log-scroll-bottom")).not_to_have_class(re.compile("visible"))
+        assert page.evaluate("isNearBottom(document.getElementById('log-container'))") is True
+
+        # Split ASR pane mirrors real-time subtitles
+        page.locator("#btn-monitor-split-asr").click()
+        expect(page.locator("#monitor-asr-pane")).to_be_visible()
+        page.wait_for_function("wsAsr && wsAsr.readyState === WebSocket.OPEN")
+        fake.set_state_on_server("running")
+        fake.publish_transcript_to_server(10, "双栏同步字幕内容")
+        expect(page.locator("#monitor-subtitle-container")).to_contain_text("双栏同步字幕内容")
+
+        # Clear monitor logs
+        page.locator("#btn-monitor-clear").click()
+        expect(page.locator("#log-container .log-line")).to_have_count(0)
+        expect(page.locator("#log-count")).to_have_text("0 条消息")
+        expect(page.locator("#log-empty")).to_be_visible()
+
+
+def test_asr_tuning_panel_sync_room_save_search_export_and_sidebar_ux(live_server):
+    base_url, fake = live_server
+    with sync_playwright() as playwright, _local_browser_session(playwright) as session:
+        page = session.context.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.wait_for_function("() => configLoaded === true")
+
+        # Dual sidebar status & lite motion toggle
+        expect(page.locator("#sidebar-status")).to_be_visible()
+        expect(page.locator("#sidebar-asr-status")).to_be_visible()
+        expect(page.locator("#sidebar-asr-label")).to_have_text("语音未启动")
+
+        page.locator("#btn-lite-motion").click()
+        expect(page.locator("body")).to_have_class(re.compile("lite-motion"))
+        assert page.evaluate("localStorage.getItem('live_bot_lite_motion')") == "1"
+
+        # Compact footer expands and collapses
+        expect(page.locator("#site-footer-details")).to_be_hidden()
+        page.locator("#btn-footer-toggle").click()
+        expect(page.locator("#site-footer-details")).to_be_visible()
+        page.locator("#btn-footer-toggle").click()
+        expect(page.locator("#site-footer-details")).to_be_hidden()
+
+        # ASR page: sync room from basic config, diagnostics badge & Scheme A tuning panel
+        page.get_by_role("button", name="语音字幕").click()
+        expect(page.locator("#asr-diag-pill")).to_contain_text("Mock RTX 4060")
+        page.locator("#asr-room").fill("")
+        page.locator("#btn-asr-sync-room").click()
+        expect(page.locator("#asr-room")).to_have_value("654321")
+
+        page.locator("#asr-tuning-panel summary").click()
+        expect(page.locator("#asr-diag-badges")).to_contain_text("CUDA 就绪")
+        expect(page.locator("#asr-diag-badges")).to_contain_text("FFmpeg 就绪")
+        page.locator('[data-asr-preset="accurate"]').click()
+        expect(page.locator("#asr-model")).to_have_value("large-v3")
+        expect(page.locator("#asr-compute-type")).to_have_value("int8_float16")
+        expect(page.locator("#asr-segmentation-mode")).to_have_value("vad")
+        expect(page.locator("#asr-tuning-summary-meta")).to_have_text("超高准确 · 省显存 · 自动断句")
+        page.locator("#asr-segmentation-mode").select_option("fixed")
+        page.locator("#asr-vad-silence-ms").fill("850")
+        page.locator("#asr-hotwords").fill("皮皮酱, 主播名")
+        page.locator("#asr-audio-enhance").uncheck()
+        page.locator("#btn-asr-save-settings").click()
+        page.wait_for_function(
+            "() => document.querySelector('#toast-container')?.textContent.includes('识别参数已保存')"
+        )
+        assert fake.config["asr_room_id"] == 654321
+        assert fake.config["asr_model"] == "large-v3"
+        assert fake.config["asr_compute_type"] == "int8_float16"
+        assert fake.config["asr_segmentation_mode"] == "fixed"
+        assert fake.config["asr_vad_silence_ms"] == 850
+        assert fake.config["asr_hotwords"] == "皮皮酱, 主播名"
+        assert fake.config["asr_audio_enhance"] is False
+        assert fake.config["asr_context_carry"] is True
+
+        # Start ASR sends all tuning parameters in request payload
+        with page.expect_response("**/api/asr/start", timeout=5000) as resp_info:
+            page.get_by_role("button", name="启动监听").click()
+        assert resp_info.value.ok
+        payload = resp_info.value.request.post_data_json
+        assert payload["room_id"] == 654321
+        assert payload["model"] == "large-v3"
+        assert payload["compute_type"] == "int8_float16"
+        assert payload["segmentation_mode"] == "fixed"
+        assert payload["vad_silence_ms"] == 850
+        assert payload["hotwords"] == "皮皮酱, 主播名"
+        assert payload["audio_enhance"] is False
+        assert payload["context_carry"] is True
+
+        fake.set_state_on_server("running")
+        expect(page.locator("#sidebar-asr-label")).to_contain_text("语音监听中")
+
+        # Subtitle search & SRT export formatting
+        fake.publish_transcript_to_server(1, "今天玩黑神话悟空")
+        fake.publish_transcript_to_server(2, "明天继续直播聊天")
+        page.locator("#subtitle-search").fill("黑神话")
+        expect(page.locator("#subtitle-container .subtitle-line").first).to_be_visible()
+        expect(page.locator("#subtitle-container .subtitle-line").nth(1)).to_be_hidden()
+
+        page.locator("#subtitle-search").fill("")
+        expect(page.locator("#subtitle-container .subtitle-line").nth(1)).to_be_visible()
+
+        srt = page.evaluate("buildSubtitleExportContent('srt')")
+        assert "00:00:01,000 --> 00:00:01,500" in srt
+        assert "今天玩黑神话悟空" in srt
+        assert "明天继续直播聊天" in srt
